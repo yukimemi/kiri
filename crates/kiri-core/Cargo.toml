@@ -10,7 +10,7 @@ description = "Progressive asynchronous search engine for kiri"
 ignore.workspace = true
 nucleo-matcher.workspace = true
 regex.workspace = true
-kiri-migemo = { path = "../kiri-migemo", version = "0.1.0" }
+kiri-migemo = { path = "../kiri-migemo", version = "0.1.1" }
 serde.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
