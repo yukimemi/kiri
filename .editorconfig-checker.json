@@ -1,3 +1,3 @@
 {
-  "Exclude": ["crates/kiri-migemo/todofuken$"]
+  "Exclude": ["crates/kiri-migemo/todofuken$", "vhs/demo\\.gif$"]
 }
