@@ -4,12 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
 description = "Framed MessagePack protocol for the kiri search worker"
 
 [dependencies]
 anyhow.workspace = true
-kiri-core = { path = "../kiri-core" }
+kiri-core = { path = "../kiri-core", version = "0.1.0" }
 rmp-serde.workspace = true
 serde.workspace = true
 tokio.workspace = true

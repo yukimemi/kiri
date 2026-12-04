@@ -2,7 +2,7 @@ kiri uses the following third-party library and data.
 
 ## rustmigemo
 
-https://github.com/oguna/rustmigemo
+https://github.com/oguna/rustmigemo (vendored as crates/kiri-migemo)
 MIT License
 Copyright (c) oguna
 

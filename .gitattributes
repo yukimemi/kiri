@@ -10,3 +10,6 @@
 # committed bytes identical regardless of where the writer ran.
 * text=auto eol=lf
 # kata:gitattributes:base:end
+
+*.bin binary
+crates/kiri-migemo/todofuken binary
