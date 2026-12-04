@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Migemo romaji-to-regex engine used by kiri (vendored from oguna/rustmigemo)"
 
 [dependencies]
-byteorder = "1"
+byteorder = "1.5.1"
 
 [dev-dependencies]
 rand = "0.9"
