@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 128" width="360" height="128" role="img" aria-label="kiri — Cut through the noise.">
+  <title>kiri — Cut through the noise.</title>
+  <style>
+    .word { fill: #0f172a; }
+    .tag { fill: #475569; }
+    @media (prefers-color-scheme: dark) {
+      .word { fill: #f8fafc; }
+      .tag { fill: #94a3b8; }
+    }
+  </style>
+  <defs>
+    <clipPath id="left"><polygon points="0,0 80,0 48,128 0,128"/></clipPath>
+    <clipPath id="right"><polygon points="86,0 128,0 128,128 54,128"/></clipPath>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="#0f172a"/>
+  <g fill="#e2e8f0">
+    <g clip-path="url(#left)">
+      <rect x="14" y="30" width="96" height="12" rx="6" opacity="0.95"/>
+      <rect x="14" y="58" width="96" height="12" rx="6" opacity="0.65"/>
+      <rect x="14" y="86" width="96" height="12" rx="6" opacity="0.4"/>
+    </g>
+    <g clip-path="url(#right)" transform="translate(6 -4)">
+      <rect x="14" y="30" width="96" height="12" rx="6" opacity="0.95"/>
+      <rect x="14" y="58" width="96" height="12" rx="6" opacity="0.65"/>
+      <rect x="14" y="86" width="96" height="12" rx="6" opacity="0.4"/>
+    </g>
+  </g>
+  <line x1="83" y1="14" x2="51" y2="114" stroke="#38bdf8" stroke-width="5" stroke-linecap="round"/>
+  <text x="152" y="78" class="word" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="68" font-weight="700" letter-spacing="2">kiri</text>
+  <text x="154" y="106" class="tag" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="15">Cut through the noise.</text>
+</svg>
