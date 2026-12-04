@@ -1,0 +1,13 @@
+[package]
+name = "kiri-migemo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Migemo romaji-to-regex engine used by kiri (vendored from oguna/rustmigemo)"
+
+[dependencies]
+byteorder = "1"
+
+[dev-dependencies]
+rand = "0.9"

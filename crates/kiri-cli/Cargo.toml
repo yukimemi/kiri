@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
 description = "Terminal and Neovim worker for the progressive kiri fuzzy finder"
 
 [[bin]]
@@ -21,8 +20,8 @@ rusqlite.workspace = true
 serde.workspace = true
 teravars.workspace = true
 tokio.workspace = true
-kiri-core = { path = "../kiri-core" }
-kiri-protocol = { path = "../kiri-protocol" }
+kiri-core = { path = "../kiri-core", version = "0.1.0" }
+kiri-protocol = { path = "../kiri-protocol", version = "0.1.0" }
 unicode-width = "0.2"
 
 [dev-dependencies]

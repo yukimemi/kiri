@@ -1,13 +1,13 @@
 use crate::MatchKind;
+use kiri_migemo::migemo::{
+    compact_dictionary::CompactDictionary, query::query as migemo_query,
+    regex_generator::RegexOperator,
+};
 use nucleo_matcher::{
     Config, Matcher, Utf32Str,
     pattern::{Atom, AtomKind, CaseMatching, Normalization},
 };
 use regex::{Regex, RegexBuilder};
-use rustmigemo::migemo::{
-    compact_dictionary::CompactDictionary, query::query as migemo_query,
-    regex_generator::RegexOperator,
-};
 use serde::{Deserialize, Serialize};
 use std::{str::FromStr, sync::LazyLock};
 use unicode_segmentation::UnicodeSegmentation;
