@@ -15,7 +15,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 dirs = "6"
-ignore = "0.4"
+ignore = "0.4.35"
 nucleo-matcher = "0.3"
 ratatui = "0.29"
 regex = "1"
