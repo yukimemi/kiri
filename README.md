@@ -1,0 +1,69 @@
+# kiri (霧)
+
+> Cut through the noise.
+
+An asynchronous, progressive native fuzzy finder for Windows, macOS and Linux. A shared Rust engine powers the terminal UI, noninteractive CLI and Neovim UI. See [DESIGN.md](DESIGN.md) for the architecture and planned extensions.
+
+## Build
+
+```sh
+cargo build --release --locked
+cargo install --path crates/kiri-cli --locked
+```
+
+The executable is `kiri` (`kiri.exe` on Windows). File search and Migemo require no installed external search commands.
+
+## CLI
+
+```sh
+kiri files
+kiri files /path/to/project
+kiri files --query main --matcher fuzzy
+kiri files --filter 'giji' --matcher migemo
+kiri files --sort 'recency:desc, alphabetical:asc'
+git branch | kiri
+kiri --filter foo --matcher exact
+```
+
+Use `--read0` and `--print0` for NUL-delimited pipelines. `--filter` is noninteractive and returns all matches unless `--limit` is set; interactive output contains only confirmed selections, with `--multi` enabling marking via Tab. File outputs are absolute paths. Piped input requires a usable terminal console for interactive mode; use `--filter` in a non-console environment. Exit status 0 means a selection or matches, 1 no matches, 130 cancelled, and 2 an error.
+
+Search modes: `fuzzy`, `exact`, `migemo`, `regex`, `fuzzy_migemo` (default), `exact_migemo`. Bare terms use the mode, `'foo` is literal substring, `^foo` prefix, `foo$` suffix, `!foo` excludes, spaces combine by AND, and standalone `|` combines by OR. Raw regex mode uses regular expressions instead of this syntax. Migemo enables queries like `giji` for `議事録`.
+
+## Neovim
+
+The Neovim frontend lives in the separate [kiri.nvim](https://github.com/yukimemi/kiri.nvim) repository. Install the `kiri` executable on PATH and add `kiri.nvim` (not this Rust workspace) to Neovim's runtimepath.
+
+Both frontends share the same configuration, history, and search engine.
+
+## Configuration
+
+kiri uses [teravars](https://github.com/yukimemi/teravars) for shared configuration, includes, Tera templates and `[vars]`. It discovers `config.toml`, `config.*.toml`, and `config.local.toml` under `~/.config/kiri` when that directory exists, otherwise under the native config directory (`%APPDATA%/kiri` on Windows). CLI `--config PATH` and Neovim `setup({ config = PATH })` can select a specific file.
+
+```toml
+[matcher]
+mode = "fuzzy_migemo"
+case_sensitive = "smart"
+
+[sorter]
+order = "score:desc, frecency:desc, alphabetical:asc"
+empty_query_order = "recency:desc, alphabetical:asc"
+
+[history]
+enabled = true
+half_life_days = 7
+max_entries = 100000
+
+[pickers.files.sorter]
+order = "recency:desc, alphabetical:asc"
+```
+
+Available sort keys: `score`, `recency`, `frequency`, `frecency`, `alphabetical`, `path`, `length`, `depth`, `modified`, `size`, `index`, `weighted`. History is shared between CLI and Neovim using a local SQLite database. Only confirmed file choices persist by default; piped or custom item text is not recorded.
+
+## Development
+
+```sh
+cargo make check
+cargo run --release -p kiri-core --example latency -- 10000
+```
+
+The latency example generates deterministic candidates and reports first result, settled discovery and query latency independently. Dictionary attribution is in [NOTICE](NOTICE).

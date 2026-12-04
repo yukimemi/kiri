@@ -1,0 +1,15 @@
+[package]
+name = "kiri-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Framed MessagePack protocol for the kiri search worker"
+
+[dependencies]
+anyhow.workspace = true
+kiri-core = { path = "../kiri-core" }
+rmp-serde.workspace = true
+serde.workspace = true
+tokio.workspace = true

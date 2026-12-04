@@ -1,0 +1,30 @@
+[workspace]
+members = ["crates/kiri-core", "crates/kiri-protocol", "crates/kiri-cli"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/yukimemi/kiri"
+# Enable crates.io publishing after the Git-only Migemo dependency is publishable.
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+dirs = "6"
+ignore = "0.4"
+nucleo-matcher = "0.3"
+ratatui = "0.29"
+regex = "1"
+rmp-serde = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive", "rc"] }
+teravars = { version = "0.9", features = ["merge"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "io-std"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+
+[profile.release]
+lto = "thin"

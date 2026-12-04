@@ -1,0 +1,29 @@
+[package]
+name = "kiri-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Terminal and Neovim worker for the progressive kiri fuzzy finder"
+
+[[bin]]
+name = "kiri"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+dirs.workspace = true
+ratatui.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+teravars.workspace = true
+tokio.workspace = true
+kiri-core = { path = "../kiri-core" }
+kiri-protocol = { path = "../kiri-protocol" }
+unicode-width = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

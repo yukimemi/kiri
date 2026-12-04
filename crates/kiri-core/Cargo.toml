@@ -1,0 +1,21 @@
+[package]
+name = "kiri-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Progressive asynchronous search engine for kiri"
+
+[dependencies]
+ignore.workspace = true
+nucleo-matcher.workspace = true
+regex.workspace = true
+rustmigemo = { git = "https://github.com/yukimemi/rustmigemo", rev = "36a17c4f3e945fdfd7ffc421468f4f90bc50251e" }
+serde.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+unicode-segmentation = "1"
+
+[dev-dependencies]
+tempfile = "3"

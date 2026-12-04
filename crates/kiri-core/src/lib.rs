@@ -1,0 +1,95 @@
+mod matcher;
+mod provider;
+mod session;
+mod sorter;
+
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, sync::Arc};
+
+pub use matcher::{CaseSensitivity, MatcherMode};
+pub use provider::{FilesOptions, ProviderEvent, spawn_files};
+pub use session::{Session, SessionOptions};
+pub use sorter::SortOrder;
+
+#[derive(Debug, Clone)]
+pub struct CandidateInput {
+    pub text: String,
+    pub value: Vec<u8>,
+    pub size: Option<u64>,
+    pub modified: Option<i64>,
+}
+
+impl CandidateInput {
+    pub fn new(text: impl Into<String>, value: Vec<u8>) -> Self {
+        Self {
+            text: text.into(),
+            value,
+            size: None,
+            modified: None,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Candidate {
+    pub id: u64,
+    pub text: String,
+    pub value: Vec<u8>,
+    pub size: Option<u64>,
+    pub modified: Option<i64>,
+}
+
+impl Candidate {
+    fn from_input(id: u64, input: CandidateInput) -> Self {
+        Self {
+            id,
+            text: input.text,
+            value: input.value,
+            size: input.size,
+            modified: input.modified,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchKind {
+    #[default]
+    All,
+    Fuzzy,
+    Exact,
+    Migemo,
+    Regex,
+    Combined,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchMatch {
+    pub candidate: Arc<Candidate>,
+    pub score: u32,
+    pub kind: MatchKind,
+    /// Half-open UTF-8 byte ranges into candidate.text.
+    pub ranges: Vec<(usize, usize)>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Snapshot {
+    pub revision: u64,
+    pub history_revision: u64,
+    pub query: String,
+    pub discovering: bool,
+    pub matching: bool,
+    pub candidates: usize,
+    pub matched: usize,
+    pub results: Vec<SearchMatch>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HistoryStats {
+    pub last_selected: i64,
+    pub frequency: u64,
+    pub frecency: f64,
+}
+
+pub type HistoryMap = HashMap<Vec<u8>, HistoryStats>;
