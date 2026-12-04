@@ -8,11 +8,6 @@ An asynchronous, progressive native fuzzy finder for Windows, macOS and Linux. A
 
 ![kiri fuzzy file search, Japanese Migemo queries, and multi-selection](vhs/demo.gif)
 
-Regenerate the demo on Linux with `bash vhs/regen.sh` (VHS 0.11.0, ttyd,
-Chrome/Chromium, FFmpeg, Python 3, and Noto Sans Mono CJK JP required),
-or download the verified GIF from the **Regenerate demo GIF** Actions
-workflow.
-
 ## Build
 
 ```sh
@@ -76,3 +71,10 @@ cargo run --release -p kiri-core --example latency -- 10000
 ```
 
 The latency example generates deterministic candidates and reports first result, settled discovery and query latency independently. Dictionary attribution is in [NOTICE](NOTICE).
+
+Regenerate the demo on Linux with `bash vhs/regen.sh` (VHS 0.11.0, ttyd,
+Chrome/Chromium, FFmpeg, Python 3, and Noto Sans Mono CJK JP required).
+Alternatively, run the **Regenerate demo GIF** Actions workflow and download
+its `demo-gif` artifact. Replace `vhs/demo.gif` with the verified `demo.gif`
+from the artifact and submit the update in a normal pull request. The workflow
+does not push changes to the repository.

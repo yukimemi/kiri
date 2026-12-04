@@ -7,7 +7,8 @@ output=${1:-$repo/vhs/demo.gif}
 mkdir -p -- "$(dirname -- "$output")"
 output=$(realpath -m -- "$output")
 
-cargo build --release --locked -p kiri-cli --target-dir "$repo/target"
+target_dir=$(realpath -m -- "${CARGO_TARGET_DIR:-$repo/target}")
+cargo build --release --locked -p kiri-cli --target-dir "$target_dir"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
@@ -19,7 +20,7 @@ export XDG_STATE_HOME="$HOME/.local/state"
 export LC_ALL=C.UTF-8 TZ=UTC VHS_PUBLISH=false
 mkdir -p "$XDG_CONFIG_HOME/kiri" "$work/project"
 cp vhs/config.toml "$XDG_CONFIG_HOME/kiri/config.toml"
-export PATH="$repo/target/release:$PATH"
+export PATH="$target_dir/release:$PATH"
 while IFS= read -r file; do
   mkdir -p "$work/project/$(dirname -- "$file")"
   printf 'Sample file: %s\n' "$file" > "$work/project/$file"

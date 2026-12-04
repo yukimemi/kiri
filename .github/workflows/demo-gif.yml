@@ -23,11 +23,17 @@ jobs:
   record:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      VHS_NO_SANDBOX: "true"
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+        continue-on-error: true
 
       - name: Install recording dependencies
         run: |
