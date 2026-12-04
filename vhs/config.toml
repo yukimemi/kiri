@@ -1,0 +1,12 @@
+[matcher]
+mode = "fuzzy_migemo"
+
+[sorter]
+order = "score:desc, alphabetical:asc"
+empty_query_order = "alphabetical:asc"
+
+[files]
+respect_ignore = false
+
+[history]
+enabled = false

@@ -6,6 +6,13 @@
 
 An asynchronous, progressive native fuzzy finder for Windows, macOS and Linux. A shared Rust engine powers the terminal UI, noninteractive CLI and Neovim UI. See [DESIGN.md](DESIGN.md) for the architecture and planned extensions.
 
+![kiri fuzzy file search, Japanese Migemo queries, and multi-selection](vhs/demo.gif)
+
+Regenerate the demo on Linux with `bash vhs/regen.sh` (VHS 0.11.0, ttyd,
+Chrome/Chromium, FFmpeg, Python 3, and Noto Sans Mono CJK JP required),
+or download the verified GIF from the **Regenerate demo GIF** Actions
+workflow.
+
 ## Build
 
 ```sh

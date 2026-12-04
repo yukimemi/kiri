@@ -1,0 +1,10 @@
+README.md
+CHANGELOG.md
+Cargo.toml
+src/main.rs
+src/config.rs
+tests/search.rs
+docs/議事録-2025.md
+docs/議事録-2026.md
+docs/議事録-draft.md
+docs/設計.md
