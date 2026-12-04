@@ -18,7 +18,7 @@ dirs = "6"
 ignore = "0.4.35"
 nucleo-matcher = "0.3"
 ratatui = "0.29"
-regex = "1"
+regex = "1.13.2"
 rmp-serde = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive", "rc"] }
