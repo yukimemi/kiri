@@ -14,7 +14,7 @@ kiri-migemo = { path = "../kiri-migemo", version = "0.1.0" }
 serde.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-unicode-segmentation = "1"
+unicode-segmentation = "1.13.3"
 
 [dev-dependencies]
 tempfile = "3.27.0"
