@@ -61,3 +61,23 @@ jobs:
           path: ${{ runner.temp }}/demo.gif
           if-no-files-found: error
           retention-days: 14
+
+      - name: Compare recording with published README demo
+        run: |
+          committed=$(sha256sum vhs/demo.gif)
+          regenerated=$(cd "$RUNNER_TEMP" && sha256sum demo.gif)
+          {
+            echo '### README demo comparison'
+            echo
+            echo 'SHA-256 checksums (committed and newly recorded):'
+            echo '```'
+            printf '%s\n' "$committed" "$regenerated"
+            echo '```'
+            if [ "${committed%% *}" = "${regenerated%% *}" ]; then
+              echo 'The recordings are byte-identical.'
+            else
+              echo 'The recordings differ. Review both visually; timing and rendering can change the bytes without changing the demonstrated behavior.'
+              echo 'Download the **demo-gif** artifact and update `vhs/demo.gif` in a normal PR if the README no longer reflects the current CLI.'
+              echo "::notice::The regenerated GIF differs from the README GIF; review the demo-gif artifact before updating." >&2
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

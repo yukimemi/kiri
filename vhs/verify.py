@@ -17,6 +17,13 @@ def verify(path):
     assert int(stream["nb_read_frames"]) > 20, stream
     assert 10 <= float(metadata["format"]["duration"]) <= 90, metadata
     assert 0 < path.stat().st_size <= 5_000_000, metadata
+    hashes = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v:0",
+        "-pix_fmt", "rgba", "-f", "framemd5", "-",
+    ], text=True)
+    distinct = {line.rsplit(",", 1)[-1].strip()
+                for line in hashes.splitlines() if line and not line.startswith("#")}
+    assert len(distinct) > 1, "GIF contains no visual animation"
     print(json.dumps(metadata, indent=2))
 
 
