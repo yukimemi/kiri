@@ -22,7 +22,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 teravars = { version = "0.9", features = ["merge"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "io-std"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
 
 [profile.release]
 lto = "thin"
