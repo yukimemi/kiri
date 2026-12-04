@@ -11,7 +11,7 @@ repository = "https://github.com/yukimemi/kiri"
 publish = false
 
 [workspace.dependencies]
-anyhow = "1"
+anyhow = "1.0.105"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 dirs = "6"
