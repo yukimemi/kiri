@@ -8,7 +8,7 @@ description = "Framed MessagePack protocol for the kiri search worker"
 
 [dependencies]
 anyhow.workspace = true
-kiri-core = { path = "../kiri-core", version = "0.1.0" }
+kiri-core = { path = "../kiri-core", version = "0.1.1" }
 rmp-serde.workspace = true
 serde.workspace = true
 tokio.workspace = true

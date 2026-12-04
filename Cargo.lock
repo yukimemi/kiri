@@ -568,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ignore",
  "kiri-migemo",
@@ -602,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-migemo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "byteorder",
  "rand",
@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "kiri-core",
