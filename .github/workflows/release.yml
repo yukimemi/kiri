@@ -309,6 +309,10 @@ jobs:
           # the `self_update` crate (e.g. via `kaishin`) can locate the
           # asset by `<bin>` + the running target-triple substring
           # (e.g. `<bin>-x86_64-pc-windows-msvc.zip`) and extract it.
+          # The archive CONTAINS the bare `<bin>[.exe]` (same layout as
+          # pj-rust-cli), so installers that unpack an archive and look
+          # for `<bin>[.exe]` inside it (the PowerShell profile's
+          # `Install-YukimemiTool`, install scripts) work unchanged.
           # Windows ships a `.zip` (7-Zip); the rest ship a `.tar.gz`.
           for bin in $bins; do
             stem="$bin-$TARGET"
@@ -321,15 +325,21 @@ jobs:
               echo "::warning::missing $src (skipping)"
               continue
             fi
+            # A scratch dir inside the workspace keeps every path relative,
+            # which the native Windows 7z requires (no `/d/a/...` paths).
+            pkg=".release-pkg"
+            rm -rf "$pkg"
+            mkdir -p "$pkg"
             if [[ "$TARGET" == *windows* ]]; then
-              cp "$src" "$stem.exe"
-              7z a "dist/$stem.zip" "$stem.exe" >/dev/null
+              cp "$src" "$pkg/$bin.exe"
+              (cd "$pkg" && 7z a "../dist/$stem.zip" "$bin.exe" >/dev/null)
               echo "staged dist/$stem.zip"
             else
-              cp "$src" "$stem"
-              COPYFILE_DISABLE=1 tar czf "dist/$stem.tar.gz" "$stem"
+              cp "$src" "$pkg/$bin"
+              COPYFILE_DISABLE=1 tar czf "dist/$stem.tar.gz" -C "$pkg" "$bin"
               echo "staged dist/$stem.tar.gz"
             fi
+            rm -rf "$pkg"
           done
           ls -la dist/
 
