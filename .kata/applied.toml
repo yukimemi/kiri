@@ -1,5 +1,5 @@
 preset = "github.com/yukimemi/pj-presets:rust-workspace"
-applied_at = "2026-12-05T03:25:44.209121958Z"
+applied_at = "2026-12-05T06:57:08.003053Z"
 
 [[templates]]
 source = "github.com/yukimemi/pj-base"
@@ -13,8 +13,8 @@ version = "0.8.1"
 
 [[templates]]
 source = "github.com/yukimemi/pj-rust-workspace"
-rev = "f389b1cf87763a1fee72dc6fd892d0b5100e8d9f"
-version = "0.3.4"
+rev = "27ebc4e799d99c1c79d7e6d1596f1818cc111454"
+version = "0.4.0"
 
 [files.".agents/skills/renri/SKILL.md"]
 once_applied = true
@@ -44,7 +44,7 @@ content_hash = "8a53e46d208f472b95504f9d3c8951b7b7daccbbb222469a87a7df93059b4289
 content_hash = "c47add76ce8c17a0fff04bc18d2bbd8fe8c3cd03cd93fbe24a16ec4ba162aff4"
 
 [files.".github/workflows/release.yml"]
-content_hash = "d540153b727699ee2f438a87ffceb9d02e7e162b2ae2b0191adbb27ec6460755"
+content_hash = "a09fbf8fe98079602f253978784d3186de601d7450675f17e07b1d132d5dac14"
 
 [files.".gitignore"]
 content_hash = "4bebd1c3417c33f9d1c51f011694f6d82b098bbb1a5a102ba56e97ab01a866ef"
