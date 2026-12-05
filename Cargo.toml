@@ -12,7 +12,7 @@ repository = "https://github.com/yukimemi/kiri"
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 crossterm = "0.29.0"
-dirs = "6"
+dirs = "7.0.0"
 ignore = "0.4.35"
 grep-regex = "0.1.15"
 grep-searcher = "0.1.18"
