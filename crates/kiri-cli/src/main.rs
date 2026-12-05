@@ -15,7 +15,7 @@ use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use kiri_core::{
     Candidate, CandidateInput, GrepSession, HistoryMap, MatcherMode, ProviderEvent, Session,
-    Snapshot, SortOrder, spawn_files,
+    Snapshot, SortOrder, spawn_dirs, spawn_files,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -60,7 +60,15 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     /// Find files under a directory (default: current directory).
-    Files { root: Option<PathBuf> },
+    Files {
+        root: Option<PathBuf>,
+        /// Find directories instead of files.
+        #[arg(long)]
+        dirs: bool,
+        /// Include hidden entries.
+        #[arg(long)]
+        hidden: bool,
+    },
     /// Search file contents live under a directory (default: current directory).
     ///
     /// Prints `path:line:column:text` for each selected hit.
@@ -124,6 +132,8 @@ async fn main() -> ExitCode {
 
 async fn run(mut args: Args) -> Result<u8> {
     let config = config::load(args.config.as_deref())?;
+    let mut files_options = config.files.clone();
+    let mut directories = false;
     let root = match args.command.take() {
         Some(Command::Serve { stdio }) => {
             anyhow::ensure!(stdio, "serve requires --stdio");
@@ -131,7 +141,11 @@ async fn run(mut args: Args) -> Result<u8> {
             return Ok(0);
         }
         Some(Command::Grep { root }) => return grep(args, config, root).await,
-        Some(Command::Files { root }) => Some(root.map_or_else(std::env::current_dir, Ok)?),
+        Some(Command::Files { root, dirs, hidden }) => {
+            directories = dirs;
+            files_options.hidden |= hidden;
+            Some(root.map_or_else(std::env::current_dir, Ok)?)
+        }
         None if io::stdin().is_terminal() => Some(std::env::current_dir()?),
         None => None,
     };
@@ -151,7 +165,6 @@ async fn run(mut args: Args) -> Result<u8> {
         options.empty_query_sort = sort.clone();
         options.sort = sort;
     }
-    let mut files_options = config.files.clone();
     files_options.metadata |=
         options.sort.needs_metadata() || options.empty_query_sort.needs_metadata();
     let (session, input) = Session::start(options);
@@ -166,7 +179,11 @@ async fn run(mut args: Args) -> Result<u8> {
         None
     };
     if let Some(root) = root {
-        spawn_files(root, files_options, input);
+        if directories {
+            spawn_dirs(root, files_options, input);
+        } else {
+            spawn_files(root, files_options, input);
+        }
     } else {
         // A blocking read can outlive the session, especially with a named pipe.
         // A dedicated thread must not keep Tokio runtime shutdown waiting.
@@ -188,7 +205,12 @@ async fn run(mut args: Args) -> Result<u8> {
         )?;
         return Ok(0);
     }
-    let values = tui::run(&session, history, args.multi, files && !args.no_preview)?;
+    let values = tui::run(
+        &session,
+        history,
+        args.multi,
+        files && !directories && !args.no_preview,
+    )?;
     drop(session);
     let Some(values) = values else {
         return Ok(130);

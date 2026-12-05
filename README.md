@@ -22,6 +22,7 @@ The executable is `kiri` (`kiri.exe` on Windows). File search and Migemo require
 ```sh
 kiri files
 kiri files /path/to/project
+kiri files --dirs --hidden             # pick a directory, including hidden directories
 kiri files --query main --matcher fuzzy
 kiri files --filter 'giji' --matcher migemo
 kiri files --sort 'recency:desc, alphabetical:asc'
@@ -29,7 +30,7 @@ git branch | kiri
 kiri --filter foo --matcher exact
 ```
 
-Use `--read0` and `--print0` for NUL-delimited pipelines. `--filter` is noninteractive and returns all matches unless `--limit` is set; interactive output contains only confirmed selections, with `--multi` enabling marking via Tab. File outputs are absolute paths. Piped input requires a usable terminal console for interactive mode; use `--filter` in a non-console environment. Exit status 0 means a selection or matches, 1 no matches, 130 cancelled, and 2 an error.
+Use `--read0` and `--print0` for NUL-delimited pipelines. `--filter` is noninteractive and returns all matches unless `--limit` is set; interactive output contains only confirmed selections, with `--multi` enabling marking via Tab. File and directory outputs are absolute paths. `files --dirs` returns directories rather than files (excluding the search root); `--hidden` includes hidden entries. Ignore rules still apply. Piped input requires a usable terminal console for interactive mode; use `--filter` in a non-console environment. Exit status 0 means a selection or matches, 1 no matches, 130 cancelled, and 2 an error.
 
 Search modes: `fuzzy`, `exact`, `migemo`, `regex`, `fuzzy_migemo` (default), `exact_migemo`. Bare terms use the mode, `'foo` is literal substring, `^foo` prefix, `foo$` suffix, `!foo` excludes, spaces combine by AND, and standalone `|` combines by OR. Raw regex mode uses regular expressions instead of this syntax. Migemo enables queries like `giji` for `議事録`.
 
@@ -44,7 +45,7 @@ kiri grep --matcher regex --filter 'fn \w+_test'
 
 Every query change cancels the running search and starts a new parallel, streaming one, so results appear while the tree is still being scanned. Hits are `<abs path>:<line>:<column>:<content>` records (`--print0` for NUL-delimited), directly usable by editors and `:cfile`. `regex` uses the query as a regular expression, `migemo` / `fuzzy_migemo` / `exact_migemo` expand it with Migemo, and `fuzzy` / `exact` search for the literal text; smart case applies. `.gitignore` rules, hidden files, binary files and files over 2 MiB are skipped (`[files]` and `[pickers.grep] max_results` in the configuration).
 
-The `files` and `grep` pickers show a file preview next to the list (hit line centered for grep) on terminals at least 100 columns wide. `Ctrl-O` toggles it, `Shift-Up` / `Shift-Down` scroll it, and `--no-preview` disables it. Previews read only the visible window, so large files stay instant.
+The `files` and `grep` pickers show a file preview next to the list (hit line centered for grep) on terminals at least 100 columns wide. `Ctrl-O` toggles it, `Shift-Up` / `Shift-Down` scroll it, and `--no-preview` disables it. Directory-only searches do not open file previews. Previews read only the visible window, so large files stay instant.
 
 ## Neovim
 
@@ -74,7 +75,7 @@ max_entries = 100000
 order = "recency:desc, alphabetical:asc"
 ```
 
-Available sort keys: `score`, `recency`, `frequency`, `frecency`, `alphabetical`, `path`, `length`, `depth`, `modified`, `size`, `index`, `weighted`. History is shared between CLI and Neovim using a local SQLite database. Only confirmed file choices persist by default; piped or custom item text is not recorded.
+Available sort keys: `score`, `recency`, `frequency`, `frecency`, `alphabetical`, `path`, `length`, `depth`, `modified`, `size`, `index`, `weighted`. History is shared between CLI and Neovim using a local SQLite database. Only confirmed file and directory choices persist by default; piped or custom item text is not recorded.
 
 ## Development
 

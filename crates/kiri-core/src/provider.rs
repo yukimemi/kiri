@@ -31,6 +31,19 @@ impl Default for FilesOptions {
 }
 
 pub fn spawn_files(root: PathBuf, options: FilesOptions, input: mpsc::Sender<ProviderEvent>) {
+    spawn_entries(root, options, input, false);
+}
+
+pub fn spawn_dirs(root: PathBuf, options: FilesOptions, input: mpsc::Sender<ProviderEvent>) {
+    spawn_entries(root, options, input, true);
+}
+
+fn spawn_entries(
+    root: PathBuf,
+    options: FilesOptions,
+    input: mpsc::Sender<ProviderEvent>,
+    directories: bool,
+) {
     tokio::task::spawn_blocking(move || {
         let root = match std::path::absolute(root) {
             Ok(root) => root,
@@ -68,7 +81,13 @@ pub fn spawn_files(root: PathBuf, options: FilesOptions, input: mpsc::Sender<Pro
                         };
                     }
                 };
-                if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                if !entry.file_type().is_some_and(|kind| {
+                    if directories {
+                        entry.depth() > 0 && kind.is_dir()
+                    } else {
+                        kind.is_file()
+                    }
+                }) {
                     return WalkState::Continue;
                 }
                 let path = entry.path();

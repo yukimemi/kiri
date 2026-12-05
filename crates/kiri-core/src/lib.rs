@@ -11,7 +11,7 @@ use std::{collections::HashMap, sync::Arc};
 pub use grep::{GrepOptions, GrepSession};
 pub use matcher::{CaseSensitivity, MatcherMode};
 pub use preview::{Preview, PreviewOptions, preview, preview_blocking};
-pub use provider::{FilesOptions, ProviderEvent, spawn_files};
+pub use provider::{FilesOptions, ProviderEvent, spawn_dirs, spawn_files};
 pub use session::{Session, SessionOptions};
 pub use sorter::SortOrder;
 

@@ -449,7 +449,7 @@ impl Actor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CandidateInput, FilesOptions, HistoryStats, spawn_files};
+    use crate::{CandidateInput, FilesOptions, HistoryStats, spawn_dirs, spawn_files};
     use std::path::PathBuf;
 
     async fn wait_for(
@@ -597,5 +597,50 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), input.closed())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn directory_discovery_excludes_files_root_and_ignored_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        std::fs::write(base.join(".ignore"), "excluded/\n").unwrap();
+        std::fs::write(base.join("file.txt"), "").unwrap();
+        for name in ["nested/child", ".hidden", "excluded/child", ".git"] {
+            std::fs::create_dir_all(base.join(name)).unwrap();
+        }
+        for hidden in [false, true] {
+            let (session, input) = Session::start(SessionOptions::default());
+            let mut rx = session.subscribe();
+            spawn_dirs(
+                base.to_path_buf(),
+                FilesOptions {
+                    hidden,
+                    ..Default::default()
+                },
+                input,
+            );
+            let snapshot = wait_for(&mut rx, |s| !s.discovering && !s.matching).await;
+            let mut values: Vec<_> = snapshot
+                .results
+                .iter()
+                .map(|result| result.candidate.value.clone())
+                .collect();
+            let mut expected: Vec<_> = ["nested", "nested/child"]
+                .into_iter()
+                .map(|name| {
+                    name.split('/')
+                        .fold(base.to_path_buf(), |path, part| path.join(part))
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .to_vec()
+                })
+                .collect();
+            if hidden {
+                expected.push(base.join(".hidden").as_os_str().as_encoded_bytes().to_vec());
+            }
+            values.sort();
+            expected.sort();
+            assert_eq!(values, expected);
+        }
     }
 }
