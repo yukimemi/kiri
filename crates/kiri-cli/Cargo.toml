@@ -22,7 +22,7 @@ teravars.workspace = true
 tokio.workspace = true
 kiri-core = { path = "../kiri-core", version = "0.2.0" }
 kiri-protocol = { path = "../kiri-protocol", version = "0.2.0" }
-unicode-width = "0.2"
+unicode-width = "0.2.3"
 
 [dev-dependencies]
 tempfile = "3.27.0"
