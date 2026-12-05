@@ -1,6 +1,7 @@
 mod config;
 mod history;
 mod tui;
+mod update;
 mod worker;
 
 use std::{
@@ -65,6 +66,18 @@ enum Command {
     ///
     /// Prints `path:line:column:text` for each selected hit.
     Grep { root: Option<PathBuf> },
+    /// Update kiri to the latest GitHub release.
+    ///
+    /// Detects how kiri was installed (cargo install / direct binary / dev build)
+    /// and exits without changes when already up to date.
+    SelfUpdate {
+        /// Skip the confirmation prompt.
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Report whether an update is available and exit without installing.
+        #[arg(long)]
+        check: bool,
+    },
     /// Run the editor protocol worker.
     Serve {
         /// Communicate using stdin and stdout.
@@ -122,9 +135,31 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(mut args: Args) -> Result<u8> {
+async fn run(args: Args) -> Result<u8> {
+    if let Some(Command::SelfUpdate { yes, check }) = args.command {
+        update::run(yes, check).await?;
+        return Ok(0);
+    }
     let config = config::load(args.config.as_deref())?;
+    // Only interactive commands may touch the network: not the worker, not `--filter`.
+    let background =
+        if args.filter.is_none() && !matches!(args.command, Some(Command::Serve { .. })) {
+            update::spawn(&config.update)
+        } else {
+            None
+        };
+    let code = run_command(args, config).await?;
+    if let Some(background) = background {
+        update::finish(background).await;
+    }
+    Ok(code)
+}
+
+async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
     let root = match args.command.take() {
+        Some(Command::SelfUpdate { .. }) => {
+            unreachable!("handled before loading the configuration")
+        }
         Some(Command::Serve { stdio }) => {
             anyhow::ensure!(stdio, "serve requires --stdio");
             worker::run(config).await?;
