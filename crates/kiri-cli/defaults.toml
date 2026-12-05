@@ -21,6 +21,12 @@ enabled = true
 half_life_days = 7.0
 max_entries = 100000
 
+[update]
+# "off" | "notify" | "install". Checked after interactive commands only (never
+# for `serve`, `--filter` or `self-update`); KIRI_NO_AUTOUPDATE=1 disables it.
+mode = "notify"
+# check_interval = "24h"
+
 [pickers.grep]
 # Live grep stops after this many matching lines.
 max_results = 1000

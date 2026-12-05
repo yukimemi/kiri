@@ -19,6 +19,7 @@ pub struct Config {
     pub max_results: usize,
     pub files: FilesOptions,
     pub history: HistoryConfig,
+    pub update: UpdateConfig,
     #[serde(default)]
     pickers: HashMap<String, PickerOptions>,
 }
@@ -36,6 +37,26 @@ struct SorterOptions {
     order: SortOrder,
     empty_query_order: SortOrder,
     history_weight: f64,
+}
+
+/// What the background update check does after an interactive command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateMode {
+    /// Never check.
+    Off,
+    /// Print a banner pointing at `kiri self-update` when a release is newer.
+    Notify,
+    /// Download and swap in the newer binary silently; it takes effect on the next launch.
+    Install,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateConfig {
+    pub mode: UpdateMode,
+    /// Minimum time between checks, e.g. "24h" or "1d".
+    pub check_interval: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -304,6 +325,26 @@ empty_query_order = "modified"
         let error = load(Some(&path)).err().expect("invalid picker limit");
         let description = format!("{error:#}");
         assert!(description.contains("files") && description.contains("max_results"));
+        Ok(())
+    }
+
+    #[test]
+    fn update_check_defaults_to_notify_and_is_configurable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[history]\nenabled = false\n")?;
+        let config = load(Some(&path))?;
+        assert_eq!(config.update.mode, UpdateMode::Notify);
+        assert_eq!(config.update.check_interval, None);
+        fs::write(
+            &path,
+            "[update]\nmode = \"install\"\ncheck_interval = \"6h\"\n",
+        )?;
+        let config = load(Some(&path))?;
+        assert_eq!(config.update.mode, UpdateMode::Install);
+        assert_eq!(config.update.check_interval.as_deref(), Some("6h"));
+        fs::write(&path, "[update]\nmode = \"sometimes\"\n")?;
+        assert!(load(Some(&path)).is_err());
         Ok(())
     }
 }

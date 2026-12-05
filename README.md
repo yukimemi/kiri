@@ -46,6 +46,16 @@ Every query change cancels the running search and starts a new parallel, streami
 
 The `files` and `grep` pickers show a file preview next to the list (hit line centered for grep) on terminals at least 100 columns wide. `Ctrl-O` toggles it, `Shift-Up` / `Shift-Down` scroll it, and `--no-preview` disables it. Previews read only the visible window, so large files stay instant.
 
+### Updating
+
+```sh
+kiri self-update            # check, confirm, then replace the binary with the latest release
+kiri self-update --yes      # no prompt (scripts)
+kiri self-update --check    # only report whether a newer release exists
+```
+
+`kiri self-update` detects whether kiri was installed with `cargo install` or as a downloaded binary, and exits unchanged when it is already current. After interactive commands (never `serve`, `--filter` or `self-update`) kiri also checks for a newer release at most once every 24 hours and prints a one-line banner on stderr. Configure it in `[update]`: `mode = "off" | "notify" | "install"` (`install` downloads and swaps the binary silently; it takes effect on the next launch) and `check_interval = "24h"`. Set `KIRI_NO_AUTOUPDATE=1` to disable the check regardless of configuration.
+
 ## Neovim
 
 The Neovim frontend lives in the separate [kiri.nvim](https://github.com/yukimemi/kiri.nvim) repository. Install the `kiri` executable on PATH and add `kiri.nvim` (not this Rust workspace) to Neovim's runtimepath.

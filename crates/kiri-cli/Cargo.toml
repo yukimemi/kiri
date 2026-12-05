@@ -15,6 +15,7 @@ anyhow.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 dirs.workspace = true
+kaishin = "0.7.5"
 ratatui.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
