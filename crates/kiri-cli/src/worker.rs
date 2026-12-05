@@ -1,7 +1,10 @@
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use anyhow::{Result, ensure};
-use kiri_core::{CandidateInput, HistoryMap, ProviderEvent, Session, Snapshot, spawn_files};
+use kiri_core::{
+    CandidateInput, GrepSession, HistoryMap, Preview, PreviewOptions, ProviderEvent, Session,
+    SessionOptions, Snapshot, preview, spawn_files,
+};
 use kiri_protocol::{
     Event, Request, SearchOptions, SnapshotData, Source, VERSION, read_frame, write_frame,
 };
@@ -16,20 +19,67 @@ use crate::{
     history,
 };
 
+/// Largest window a client may request on either side of the focused line.
+const MAX_PREVIEW_LINES: usize = 200;
+
+enum Engine {
+    Files(Session),
+    Items(Session),
+    Grep(GrepSession),
+}
+
+impl Engine {
+    fn set_query(&self, query: String) -> u64 {
+        match self {
+            Self::Files(session) | Self::Items(session) => session.set_query(query),
+            Self::Grep(grep) => grep.set_query(query),
+        }
+    }
+
+    fn subscribe(&self) -> watch::Receiver<Arc<Snapshot>> {
+        match self {
+            Self::Files(session) | Self::Items(session) => session.subscribe(),
+            Self::Grep(grep) => grep.subscribe(),
+        }
+    }
+
+    /// Only the files picker ranks by, and records into, selection history.
+    fn files(&self) -> Option<&Session> {
+        match self {
+            Self::Files(session) => Some(session),
+            Self::Items(_) | Self::Grep(_) => None,
+        }
+    }
+}
+
+struct PreviewJob {
+    request_id: u64,
+    task: JoinHandle<()>,
+}
+
 struct ActiveSession {
-    session: Session,
+    engine: Engine,
     snapshots: watch::Receiver<Arc<Snapshot>>,
     monitor: JoinHandle<()>,
+    preview: Option<PreviewJob>,
     core_revision: u64,
     revision: u64,
     published: bool,
-    files: bool,
 }
 
 impl Drop for ActiveSession {
     fn drop(&mut self) {
         self.monitor.abort();
+        if let Some(job) = self.preview.take() {
+            job.task.abort();
+        }
     }
+}
+
+struct PreviewReply {
+    request_id: u64,
+    session_id: u64,
+    preview: Preview,
 }
 
 struct Record {
@@ -88,9 +138,40 @@ struct Worker {
     notify: Arc<Notify>,
     history: Option<Arc<HistoryMap>>,
     records: Option<mpsc::Sender<Record>>,
+    previews: mpsc::Sender<PreviewReply>,
 }
 
 impl Worker {
+    fn search_options(
+        &self,
+        picker: &str,
+        query: String,
+        overrides: &SearchOptions,
+    ) -> Result<SessionOptions> {
+        let mut options = self.config.session_options(picker, query, overrides.limit);
+        if let Some(value) = overrides.matcher {
+            options.matcher = value;
+        }
+        if let Some(value) = overrides.case_sensitive {
+            options.case_sensitive = value;
+        }
+        if let Some(value) = &overrides.sort {
+            options.empty_query_sort = value.clone();
+            options.sort = value.clone();
+        }
+        if let Some(value) = &overrides.empty_query_sort {
+            options.empty_query_sort = value.clone();
+        }
+        if let Some(value) = overrides.history_weight {
+            ensure!(
+                (0.0..=1.0).contains(&value),
+                "history_weight must be between 0 and 1"
+            );
+            options.history_weight = value;
+        }
+        Ok(options)
+    }
+
     fn open(
         &mut self,
         id: u64,
@@ -107,50 +188,15 @@ impl Worker {
             !self.sessions.contains_key(&id),
             "session {id} already exists"
         );
-        let files = matches!(source, Source::Files { .. });
-        let mut options = self.config.session_options(
-            if files { "files" } else { "items" },
-            query,
-            overrides.limit,
-        );
-        if let Some(value) = overrides.matcher {
-            options.matcher = value;
-        }
-        if let Some(value) = overrides.case_sensitive {
-            options.case_sensitive = value;
-        }
-        if let Some(value) = overrides.sort {
-            options.empty_query_sort = value.clone();
-            options.sort = value;
-        }
-        if let Some(value) = overrides.empty_query_sort {
-            options.empty_query_sort = value;
-        }
-        if let Some(value) = overrides.history_weight {
-            ensure!(
-                (0.0..=1.0).contains(&value),
-                "history_weight must be between 0 and 1"
-            );
-            options.history_weight = value;
-        }
-        let metadata = options.sort.needs_metadata() || options.empty_query_sort.needs_metadata();
-        let (session, input) = Session::start(options);
-        if files && let Some(history) = &self.history {
-            session.set_history(history.clone());
-        }
-        let snapshots = session.subscribe();
-        let core_revision = snapshots.borrow().revision;
-        let mut monitor_rx = snapshots.clone();
-        let notify = self.notify.clone();
-        let monitor = tokio::spawn(async move {
-            // A notification means one or more sessions changed. The main
-            // loop reads their latest watch values, not a queue of snapshots.
-            while monitor_rx.changed().await.is_ok() {
-                notify.notify_one();
-            }
-        });
-        match source {
+        let engine = match source {
             Source::Files { root, options } => {
+                let search = self.search_options("files", query, &overrides)?;
+                let metadata =
+                    search.sort.needs_metadata() || search.empty_query_sort.needs_metadata();
+                let (session, input) = Session::start(search);
+                if let Some(history) = &self.history {
+                    session.set_history(history.clone());
+                }
                 let mut file_options = self.config.files.clone();
                 if let Some(hidden) = options.hidden {
                     file_options.hidden = hidden;
@@ -160,8 +206,11 @@ impl Worker {
                 }
                 file_options.metadata |= metadata;
                 spawn_files(PathBuf::from(root), file_options, input);
+                Engine::Files(session)
             }
             Source::Items { items } => {
+                let search = self.search_options("items", query, &overrides)?;
+                let (session, input) = Session::start(search);
                 tokio::spawn(async move {
                     for item in items {
                         if input
@@ -176,22 +225,124 @@ impl Worker {
                         }
                     }
                 });
+                Engine::Items(session)
             }
-        }
+            Source::Grep { root, options } => {
+                let mut grep =
+                    self.config
+                        .grep_options(PathBuf::from(root), query, overrides.limit);
+                if let Some(value) = overrides.matcher {
+                    grep.matcher = value;
+                }
+                if let Some(value) = overrides.case_sensitive {
+                    grep.case_sensitive = value;
+                }
+                if let Some(hidden) = options.hidden {
+                    grep.files.hidden = hidden;
+                }
+                if let Some(respect_ignore) = options.respect_ignore {
+                    grep.files.respect_ignore = respect_ignore;
+                }
+                Engine::Grep(GrepSession::start(grep))
+            }
+        };
+        let snapshots = engine.subscribe();
+        let core_revision = snapshots.borrow().revision;
+        let mut monitor_rx = snapshots.clone();
+        let notify = self.notify.clone();
+        let monitor = tokio::spawn(async move {
+            // A notification means one or more sessions changed. The main
+            // loop reads their latest watch values, not a queue of snapshots.
+            while monitor_rx.changed().await.is_ok() {
+                notify.notify_one();
+            }
+        });
         self.sessions.insert(
             id,
             ActiveSession {
-                session,
+                engine,
                 snapshots,
                 monitor,
+                preview: None,
                 core_revision,
                 revision,
                 published: false,
-                files,
             },
         );
         self.notify.notify_one();
         Ok(())
+    }
+
+    // A newer request for the session supersedes the in-flight one, and the
+    // reply is dropped unless it still belongs to the latest request.
+    fn preview(
+        &mut self,
+        request_id: u64,
+        session_id: u64,
+        path: String,
+        line: Option<u32>,
+        before: Option<usize>,
+        after: Option<usize>,
+    ) -> Result<()> {
+        let session = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown session {session_id}"))?;
+        ensure!(
+            !matches!(session.engine, Engine::Items(_)),
+            "items cannot be previewed"
+        );
+        ensure!(!path.is_empty(), "preview path must not be empty");
+        if let Some(job) = session.preview.take() {
+            job.task.abort();
+        }
+        let defaults = PreviewOptions::default();
+        let options = PreviewOptions {
+            line,
+            before: before.unwrap_or(defaults.before).min(MAX_PREVIEW_LINES),
+            after: after.unwrap_or(defaults.after).min(MAX_PREVIEW_LINES),
+            ..defaults
+        };
+        let replies = self.previews.clone();
+        let task = tokio::spawn(async move {
+            let preview = preview(PathBuf::from(path), options).await;
+            let _ = replies
+                .send(PreviewReply {
+                    request_id,
+                    session_id,
+                    preview,
+                })
+                .await;
+        });
+        session.preview = Some(PreviewJob { request_id, task });
+        Ok(())
+    }
+
+    async fn publish_preview<W: AsyncWrite + Unpin>(
+        &mut self,
+        reply: PreviewReply,
+        output: &mut W,
+    ) -> Result<()> {
+        let Some(session) = self.sessions.get_mut(&reply.session_id) else {
+            return Ok(());
+        };
+        if session
+            .preview
+            .as_ref()
+            .is_none_or(|job| job.request_id != reply.request_id)
+        {
+            return Ok(());
+        }
+        session.preview = None;
+        write_frame(
+            output,
+            &Event::Preview {
+                request_id: reply.request_id,
+                session_id: reply.session_id,
+                preview: &reply.preview,
+            },
+        )
+        .await
     }
 
     async fn handle<W: AsyncWrite + Unpin>(
@@ -225,7 +376,7 @@ impl Worker {
             } => {
                 let result = match self.sessions.get_mut(&session_id) {
                     Some(session) if revision > session.revision => {
-                        session.core_revision = session.session.set_query(query);
+                        session.core_revision = session.engine.set_query(query);
                         session.revision = revision;
                         session.published = false;
                         self.notify.notify_one();
@@ -242,7 +393,7 @@ impl Worker {
                 values,
             } => {
                 let result = match self.sessions.get(&session_id) {
-                    Some(session) if session.files => {
+                    Some(session) if session.engine.files().is_some() => {
                         if let Some(records) = &self.records {
                             // Do not await a slow history task while serving
                             // other pickers (including its own reply queue).
@@ -259,11 +410,23 @@ impl Worker {
                             Ok(())
                         }
                     }
-                    Some(_) => Ok(()), // Item selections have no history.
+                    Some(_) => Ok(()), // Item and grep selections have no history.
                     None => Err(anyhow::anyhow!("unknown session {session_id}")),
                 };
                 (request_id, Some(session_id), result)
             }
+            Request::Preview {
+                request_id,
+                session_id,
+                path,
+                line,
+                before,
+                after,
+            } => match self.preview(request_id, session_id, path, line, before, after) {
+                // The preview event itself answers a successful request.
+                Ok(()) => return Ok(true),
+                Err(error) => (request_id, Some(session_id), Err(error)),
+            },
             Request::Close {
                 request_id,
                 session_id,
@@ -339,8 +502,10 @@ impl Worker {
     ) -> Result<()> {
         match reply {
             HistoryReply::Loaded(history) => {
-                for session in self.sessions.values().filter(|session| session.files) {
-                    session.session.set_history(history.clone());
+                for session in self.sessions.values() {
+                    if let Some(files) = session.engine.files() {
+                        files.set_history(history.clone());
+                    }
                 }
                 self.history = Some(history);
             }
@@ -426,6 +591,7 @@ pub async fn run(config: Config) -> Result<()> {
         }
     }
     let (reply_tx, mut reply_rx) = mpsc::channel(16);
+    let (preview_tx, mut preview_rx) = mpsc::channel(16);
     let (records, history_handle) = if config.history.enabled {
         let (tx, rx) = mpsc::channel(64);
         (
@@ -445,6 +611,7 @@ pub async fn run(config: Config) -> Result<()> {
         notify: Arc::new(Notify::new()),
         history: None,
         records,
+        previews: preview_tx,
     };
     // Keep one read future alive across snapshot/history notifications. This
     // prevents a select cancellation from losing partially read frames, and
@@ -460,6 +627,7 @@ pub async fn run(config: Config) -> Result<()> {
                         result = &mut read => break result,
                         _ = notify.notified() => worker.publish(&mut output).await?,
                         Some(reply) = reply_rx.recv() => worker.update_history(reply, &mut output).await?,
+                        Some(reply) = preview_rx.recv() => worker.publish_preview(reply, &mut output).await?,
                     }
                 }
             };

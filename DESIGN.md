@@ -106,7 +106,7 @@ Worker transport: stdio, MessagePack with a bounded u32 big-endian length prefix
 ## Implementation sequence
 
 1. End-to-end vertical slice: workspace, teravars configuration, core progressive sessions, fuzzy/exact/regex/Migemo, configurable sort, file/items sources, stdin/filter/TUI, shared SQLite history, worker and Neovim file/items picker.
-2. Extend the same core with preview, query-dependent live grep (including Migemo), file list cache and filesystem watch/delta updates; add Git and directory providers.
+2. Done in v0.2: asynchronous bounded preview and query-dependent live grep (including Migemo; every query revision cancels and restarts a streaming parallel search). Next: file list cache and filesystem watch/delta updates; Git and directory providers.
 3. Expand frontend actions, editor sources, streaming custom picker API, layouts/themes, and diagnostics. Add installation/distribution workflows and compatibility tests on Windows, Linux and macOS. Migemo is vendored as the publishable `kiri-migemo` crate (from oguna/rustmigemo, MIT).
 
 Performance targets, not claims: <1 ms plugin-load overhead, first UI paint <16 ms, warm query response <10 ms, 60 FPS, usable streaming with 1M candidates. Record first paint and first result independently (Windows process creation contributes to the latter). Benchmark with deterministic generated inputs and real repository trees, cold/warm, and with Migemo initialization separately.

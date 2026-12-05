@@ -1,8 +1,10 @@
+mod preview;
+
 use std::{
     borrow::Cow,
     io::{self, IsTerminal},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -12,7 +14,7 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use kiri_core::{Candidate, SearchMatch, Session, Snapshot};
+use kiri_core::{Candidate, SearchMatch, Snapshot};
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
@@ -21,10 +23,11 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, Paragraph},
 };
-use tokio::sync::oneshot::error::TryRecvError;
+use tokio::{runtime::Handle, sync::oneshot::error::TryRecvError};
 use unicode_width::UnicodeWidthChar;
 
-use crate::HistoryReceiver;
+use crate::{HistoryReceiver, Search};
+use preview::{Pane, SCROLL_STEP};
 
 struct TerminalGuard;
 
@@ -172,10 +175,12 @@ struct Finder {
     multi: bool,
     offset: usize,
     page: usize,
+    /// Present when candidates can be previewed (files and grep hits).
+    pane: Option<Pane>,
 }
 
 impl Finder {
-    fn new(snapshot: Arc<Snapshot>, multi: bool) -> Self {
+    fn new(snapshot: Arc<Snapshot>, multi: bool, pane: Option<Pane>) -> Self {
         let mut selection = Selection::default();
         selection.refresh(&snapshot.results);
         Self {
@@ -187,6 +192,7 @@ impl Finder {
             multi,
             offset: 0,
             page: 1,
+            pane,
         }
     }
 
@@ -199,12 +205,29 @@ impl Finder {
         true
     }
 
-    fn set_query(&mut self, session: &Session) {
-        self.revision = session.set_query(self.query.text.clone());
+    fn set_query(&mut self, search: &impl Search) {
+        self.revision = search.set_query(self.query.text.clone());
         // Never render or accept results for the previous query revision.
         self.snapshot = None;
     }
 
+    /// Point the pane at the selected candidate for this snapshot revision and
+    /// collect finished reads. Returns whether the preview needs a redraw.
+    fn sync_preview(&mut self, width: u16, now: Instant) -> bool {
+        let Some(pane) = &mut self.pane else {
+            return false;
+        };
+        let selected = if pane.visible(width) {
+            self.snapshot.as_ref().and_then(|snapshot| {
+                let item = snapshot.results.get(self.selection.index?)?;
+                Some(((item.candidate.id, snapshot.revision), &*item.candidate))
+            })
+        } else {
+            None
+        };
+        pane.want(selected, now);
+        pane.poll(now)
+    }
     fn navigate(&mut self, delta: isize) {
         if let Some(snapshot) = &self.snapshot {
             self.selection.navigate(&snapshot.results, delta);
@@ -252,9 +275,19 @@ impl Finder {
             frame.set_cursor_position((query_inner.x + column, query_inner.y));
         }
 
+        let width = frame.area().width;
+        let preview_visible = self.pane.as_ref().is_some_and(|pane| pane.visible(width));
+        let (list_area, preview_area) = if preview_visible {
+            let [list, preview] =
+                Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                    .areas(result_area);
+            (list, Some(preview))
+        } else {
+            (result_area, None)
+        };
         let result_block = Block::default().borders(Borders::ALL).title(" Results ");
-        let inner = result_block.inner(result_area);
-        frame.render_widget(result_block, result_area);
+        let inner = result_block.inner(list_area);
+        frame.render_widget(result_block, list_area);
         self.page = usize::from(inner.height).max(1);
         if let Some(snapshot) = &self.snapshot {
             if let Some(index) = self.selection.index {
@@ -290,6 +323,15 @@ impl Finder {
                 });
             frame.render_widget(List::new(items), inner);
         }
+        if let (Some(pane), Some(area)) = (self.pane.as_mut(), preview_area) {
+            let block = Block::default().borders(Borders::ALL).title(" Preview ");
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            if inner.width != 0 && inner.height != 0 {
+                let rows = pane.rows(usize::from(inner.width), usize::from(inner.height));
+                frame.render_widget(Paragraph::new(rows), inner);
+            }
+        }
 
         let status = if let Some(snapshot) = &self.snapshot {
             let state = if snapshot.discovering && snapshot.matching {
@@ -316,8 +358,15 @@ impl Finder {
         } else {
             String::new()
         };
+        let preview = if self.pane.is_some() {
+            " · Ctrl-O preview"
+        } else {
+            ""
+        };
         frame.render_widget(
-            Paragraph::new(format!("{status}{marks} · Enter accept · Esc cancel")),
+            Paragraph::new(format!(
+                "{status}{marks} · Enter accept{preview} · Esc cancel"
+            )),
             status_area,
         );
     }
@@ -365,21 +414,23 @@ fn match_spans<'a>(spans: &mut Vec<Span<'a>>, item: &'a SearchMatch) {
 }
 
 pub(crate) fn run(
-    session: &Session,
+    search: &impl Search,
     mut history: Option<HistoryReceiver>,
     multi: bool,
+    previewable: bool,
 ) -> Result<Option<Vec<Arc<Candidate>>>> {
     let _guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stderr()))?;
     terminal.clear()?;
-    let mut snapshots = session.subscribe();
-    let mut finder = Finder::new(snapshots.borrow_and_update().clone(), multi);
+    let mut snapshots = search.subscribe();
+    let pane = previewable.then(|| Pane::new(Handle::current()));
+    let mut finder = Finder::new(snapshots.borrow_and_update().clone(), multi, pane);
     let mut redraw = true;
     loop {
         if let Some(receiver) = history.as_mut() {
             match receiver.try_recv() {
                 Ok(result) => {
-                    session.set_history(result?);
+                    search.set_history(result?);
                     history = None;
                 }
                 Err(TryRecvError::Empty) => {}
@@ -392,6 +443,8 @@ pub(crate) fn run(
         {
             redraw |= finder.update(snapshots.borrow_and_update().clone());
         }
+        let width = terminal.size().context("reading terminal size")?.width;
+        redraw |= finder.sync_preview(width, Instant::now());
         if redraw {
             terminal.draw(|frame| finder.draw(frame))?;
             redraw = false;
@@ -417,6 +470,22 @@ pub(crate) fn run(
                     KeyCode::Enter => {
                         if let Some(values) = finder.accept() {
                             return Ok(Some(values));
+                        }
+                    }
+                    KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                        if let Some(pane) = &mut finder.pane {
+                            pane.scroll_by(-SCROLL_STEP);
+                        }
+                    }
+                    KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                        if let Some(pane) = &mut finder.pane {
+                            pane.scroll_by(SCROLL_STEP);
+                        }
+                    }
+                    KeyCode::Char('o') if control => {
+                        let width = terminal.size().context("reading terminal size")?.width;
+                        if let Some(pane) = &mut finder.pane {
+                            pane.toggle(width);
                         }
                     }
                     KeyCode::Up => finder.navigate(-1),
@@ -451,7 +520,7 @@ pub(crate) fn run(
             _ => continue,
         }
         if changed {
-            finder.set_query(session);
+            finder.set_query(search);
         }
         redraw = true;
     }
@@ -469,6 +538,7 @@ mod tests {
                 value: id.to_string().into_bytes(),
                 size: None,
                 modified: None,
+                location: None,
             }),
             score: 0,
             kind: kiri_core::MatchKind::All,

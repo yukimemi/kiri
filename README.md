@@ -33,6 +33,19 @@ Use `--read0` and `--print0` for NUL-delimited pipelines. `--filter` is noninter
 
 Search modes: `fuzzy`, `exact`, `migemo`, `regex`, `fuzzy_migemo` (default), `exact_migemo`. Bare terms use the mode, `'foo` is literal substring, `^foo` prefix, `foo$` suffix, `!foo` excludes, spaces combine by AND, and standalone `|` combines by OR. Raw regex mode uses regular expressions instead of this syntax. Migemo enables queries like `giji` for `議事録`.
 
+### Live grep and preview
+
+```sh
+kiri grep                                  # search file contents under the current directory
+kiri grep ~/src --query 'TODO' --matcher exact
+kiri grep --filter 'giji'                  # Migemo: finds 議事録 from romaji
+kiri grep --matcher regex --filter 'fn \w+_test'
+```
+
+Every query change cancels the running search and starts a new parallel, streaming one, so results appear while the tree is still being scanned. Hits are `<abs path>:<line>:<column>:<content>` records (`--print0` for NUL-delimited), directly usable by editors and `:cfile`. `regex` uses the query as a regular expression, `migemo` / `fuzzy_migemo` / `exact_migemo` expand it with Migemo, and `fuzzy` / `exact` search for the literal text; smart case applies. `.gitignore` rules, hidden files, binary files and files over 2 MiB are skipped (`[files]` and `[pickers.grep] max_results` in the configuration).
+
+The `files` and `grep` pickers show a file preview next to the list (hit line centered for grep) on terminals at least 100 columns wide. `Ctrl-O` toggles it, `Shift-Up` / `Shift-Down` scroll it, and `--no-preview` disables it. Previews read only the visible window, so large files stay instant.
+
 ## Neovim
 
 The Neovim frontend lives in the separate [kiri.nvim](https://github.com/yukimemi/kiri.nvim) repository. Install the `kiri` executable on PATH and add `kiri.nvim` (not this Rust workspace) to Neovim's runtimepath.

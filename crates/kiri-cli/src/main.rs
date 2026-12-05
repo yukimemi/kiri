@@ -4,8 +4,9 @@ mod tui;
 mod worker;
 
 use std::{
+    ffi::OsStr,
     io::{self, BufRead, IsTerminal, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
 };
@@ -13,10 +14,10 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use kiri_core::{
-    CandidateInput, HistoryMap, MatcherMode, ProviderEvent, Session, Snapshot, SortOrder,
-    spawn_files,
+    Candidate, CandidateInput, GrepSession, HistoryMap, MatcherMode, ProviderEvent, Session,
+    Snapshot, SortOrder, spawn_files,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 #[derive(Parser)]
 #[command(name = "kiri", version, about = "A progressive fuzzy finder")]
@@ -51,12 +52,19 @@ struct Args {
     /// Maximum number of results; filtering is unlimited by default.
     #[arg(long, global = true)]
     limit: Option<usize>,
+    /// Never show the preview pane (Ctrl-O toggles it otherwise).
+    #[arg(long, global = true)]
+    no_preview: bool,
 }
 
 #[derive(Subcommand)]
 enum Command {
     /// Find files under a directory (default: current directory).
     Files { root: Option<PathBuf> },
+    /// Search file contents live under a directory (default: current directory).
+    ///
+    /// Prints `path:line:column:text` for each selected hit.
+    Grep { root: Option<PathBuf> },
     /// Run the editor protocol worker.
     Serve {
         /// Communicate using stdin and stdout.
@@ -66,6 +74,41 @@ enum Command {
 }
 
 type HistoryReceiver = oneshot::Receiver<Result<Arc<HistoryMap>>>;
+
+/// A query-driven stream of snapshots: what the finder and `--filter` need from
+/// files/stdin sessions and from live grep alike.
+pub(crate) trait Search {
+    fn subscribe(&self) -> watch::Receiver<Arc<Snapshot>>;
+    fn set_query(&self, query: String) -> u64;
+    /// Sources without history ignore it.
+    fn set_history(&self, _stats: Arc<HistoryMap>) -> u64 {
+        0
+    }
+}
+
+impl Search for Session {
+    fn subscribe(&self) -> watch::Receiver<Arc<Snapshot>> {
+        Session::subscribe(self)
+    }
+
+    fn set_query(&self, query: String) -> u64 {
+        Session::set_query(self, query)
+    }
+
+    fn set_history(&self, stats: Arc<HistoryMap>) -> u64 {
+        Session::set_history(self, stats)
+    }
+}
+
+impl Search for GrepSession {
+    fn subscribe(&self) -> watch::Receiver<Arc<Snapshot>> {
+        GrepSession::subscribe(self)
+    }
+
+    fn set_query(&self, query: String) -> u64 {
+        GrepSession::set_query(self, query)
+    }
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -79,14 +122,15 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(args: Args) -> Result<u8> {
+async fn run(mut args: Args) -> Result<u8> {
     let config = config::load(args.config.as_deref())?;
-    let root = match args.command {
+    let root = match args.command.take() {
         Some(Command::Serve { stdio }) => {
             anyhow::ensure!(stdio, "serve requires --stdio");
             worker::run(config).await?;
             return Ok(0);
         }
+        Some(Command::Grep { root }) => return grep(args, config, root).await,
         Some(Command::Files { root }) => Some(root.map_or_else(std::env::current_dir, Ok)?),
         None if io::stdin().is_terminal() => Some(std::env::current_dir()?),
         None => None,
@@ -144,7 +188,7 @@ async fn run(args: Args) -> Result<u8> {
         )?;
         return Ok(0);
     }
-    let values = tui::run(&session, history, args.multi)?;
+    let values = tui::run(&session, history, args.multi, files && !args.no_preview)?;
     drop(session);
     let Some(values) = values else {
         return Ok(130);
@@ -164,10 +208,79 @@ async fn run(args: Args) -> Result<u8> {
     Ok(0)
 }
 
-async fn filter(session: &Session, history: Option<HistoryReceiver>) -> Result<Arc<Snapshot>> {
-    let mut snapshots = session.subscribe();
+/// Live grep: prints `path:line:column:text` records, as `--filter` output or the
+/// interactive selection. Hits never touch the selection history.
+async fn grep(args: Args, config: config::Config, root: Option<PathBuf>) -> Result<u8> {
+    // Hit values are root-joined paths: an absolute root makes them absolute.
+    let root = std::path::absolute(root.map_or_else(std::env::current_dir, Ok)?)
+        .context("resolving the search root")?;
+    let filtering = args.filter.is_some();
+    let query = args.filter.or(args.query).unwrap_or_default();
+    let mut options = config.grep_options(root.clone(), query, args.limit);
+    if filtering {
+        // Configuration limits bound interactive rendering, not batch output.
+        options.limit = args.limit.unwrap_or(usize::MAX);
+    }
+    if let Some(matcher) = args.matcher {
+        options.matcher = matcher;
+    }
+    let session = GrepSession::start(options);
+    let hits = if filtering {
+        let snapshot = filter(&session, None).await?;
+        snapshot
+            .results
+            .iter()
+            .map(|item| item.candidate.clone())
+            .collect()
+    } else {
+        match tui::run(&session, None, args.multi, !args.no_preview)? {
+            Some(hits) => hits,
+            None => return Ok(130),
+        }
+    };
+    drop(session);
+    if hits.is_empty() {
+        return Ok(1);
+    }
+    write_values(
+        io::stdout().lock(),
+        hits.iter().filter_map(|hit| grep_record(&root, hit)),
+        args.print0,
+    )?;
+    Ok(0)
+}
+
+/// The path of a files/grep candidate value (the raw bytes of an OS path).
+pub(crate) fn value_path(value: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(OsStr::from_bytes(value))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(OsStr::new(&*String::from_utf8_lossy(value)))
+    }
+}
+
+/// `<absolute path>:<line>:<column>:<content>`, where content is the hit text after
+/// the `<relative path>:<line>: ` prefix that grep candidates display.
+fn grep_record(root: &Path, hit: &Candidate) -> Option<Vec<u8>> {
+    let location = hit.location?;
+    let path = value_path(&hit.value);
+    let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+    let prefix = relative.len() + format!(":{}: ", location.line).len();
+    let content = hit.text.get(prefix..).unwrap_or_default();
+    let mut record = hit.value.clone();
+    record
+        .extend_from_slice(format!(":{}:{}:{content}", location.line, location.column).as_bytes());
+    Some(record)
+}
+
+async fn filter(search: &impl Search, history: Option<HistoryReceiver>) -> Result<Arc<Snapshot>> {
+    let mut snapshots = search.subscribe();
     let history_revision = if let Some(history) = history {
-        session.set_history(history.await.context("loading history")??)
+        search.set_history(history.await.context("loading history")??)
     } else {
         0
     };
@@ -277,5 +390,35 @@ mod tests {
                 .collect::<Vec<_>>(),
             [b"a".as_slice(), b"", b"last\r"]
         );
+    }
+
+    #[test]
+    fn grep_records_use_absolute_paths_and_keep_the_hit_text_verbatim() {
+        let root = PathBuf::from(if cfg!(windows) {
+            r"C:\Users\名前\proj"
+        } else {
+            "/home/名前/proj"
+        });
+        let relative = Path::new("src").join("日本語: 5: x.rs");
+        let path = root.join(&relative);
+        let content = "fn 関数() { // 7: ok:";
+        let hit = Candidate {
+            id: 0,
+            text: format!("{}:{}: {content}", relative.to_string_lossy(), 42),
+            value: path.as_os_str().as_encoded_bytes().to_vec(),
+            size: None,
+            modified: None,
+            location: Some(kiri_core::Location {
+                line: 42,
+                column: 4,
+            }),
+        };
+        let mut expected = path.to_string_lossy().into_owned();
+        expected.push_str(&format!(":42:4:{content}"));
+        assert_eq!(grep_record(&root, &hit).unwrap(), expected.as_bytes());
+        let mut output = Vec::new();
+        write_values(&mut output, grep_record(&root, &hit), true).unwrap();
+        assert_eq!(output, [expected.as_bytes(), b"\0"].concat());
+        assert_eq!(value_path(&hit.value), path);
     }
 }
