@@ -213,6 +213,11 @@ static DICTIONARY: LazyLock<CompactDictionary> = LazyLock::new(|| {
     CompactDictionary::new(&include_bytes!("../assets/migemo-compact-dict.bin").to_vec())
 });
 
+/// Regular expression matching the Migemo expansion of `text` (and `text` itself).
+pub(crate) fn migemo_pattern(text: &str) -> String {
+    migemo_query(text.to_string(), &DICTIONARY, &RegexOperator::Default)
+}
+
 pub(crate) fn requires_migemo(query: &str, mode: MatcherMode) -> bool {
     mode.includes_migemo() && parse(query).iter().flatten().any(|term| !term.literal)
 }

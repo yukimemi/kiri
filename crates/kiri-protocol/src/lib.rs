@@ -2,12 +2,12 @@
 //! MessagePack map. Each frame is independent and limited to MAX_FRAME_SIZE.
 
 use anyhow::{Context, Result, ensure};
-use kiri_core::{CaseSensitivity, MatchKind, MatcherMode, Snapshot, SortOrder};
+use kiri_core::{CaseSensitivity, MatchKind, MatcherMode, Preview, Snapshot, SortOrder};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::borrow::Cow;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -40,6 +40,12 @@ pub enum Source {
         #[serde(default)]
         options: FileOptions,
     },
+    /// Live grep: each match is a line inside a file under `root`.
+    Grep {
+        root: String,
+        #[serde(default)]
+        options: FileOptions,
+    },
     Items {
         items: Vec<Item>,
     },
@@ -67,6 +73,16 @@ pub enum Request {
         revision: u64,
         query: String,
     },
+    /// Ask for a file window. The answer is an `Event::Preview` with the same
+    /// `request_id`; a newer preview request for a session supersedes an older one.
+    Preview {
+        request_id: u64,
+        session_id: u64,
+        path: String,
+        line: Option<u32>,
+        before: Option<usize>,
+        after: Option<usize>,
+    },
     Accept {
         request_id: u64,
         session_id: u64,
@@ -90,6 +106,12 @@ pub struct Match<'a> {
     pub kind: &'a MatchKind,
     /// Half-open UTF-8 byte ranges in `text`.
     pub ranges: &'a [(usize, usize)],
+    /// 1-based line of the first hit (grep only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// 1-based byte column of the first hit (grep only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -121,6 +143,8 @@ impl<'a> From<&'a Snapshot> for SnapshotData<'a> {
                     score: result.score,
                     kind: &result.kind,
                     ranges: &result.ranges,
+                    line: result.candidate.location.map(|location| location.line),
+                    column: result.candidate.location.map(|location| location.column),
                 })
                 .collect(),
             error: snapshot.error.as_deref(),
@@ -148,6 +172,11 @@ pub enum Event<'a> {
         session_id: u64,
         revision: u64,
         snapshot: SnapshotData<'a>,
+    },
+    Preview {
+        request_id: u64,
+        session_id: u64,
+        preview: &'a Preview,
     },
 }
 
@@ -200,6 +229,8 @@ pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kiri_core::{Candidate, Location, SearchMatch};
+    use std::{collections::HashMap, sync::Arc};
 
     #[tokio::test]
     async fn fragmented_frames_preserve_boundaries() {
@@ -256,5 +287,259 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    async fn round_trip<I: Serialize, O: DeserializeOwned>(message: &I) -> O {
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, message).await.unwrap();
+        read_frame(&mut bytes.as_slice()).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn grep_open_defaults_its_options() {
+        #[derive(Serialize)]
+        struct Bare {
+            r#type: &'static str,
+            request_id: u64,
+            session_id: u64,
+            revision: u64,
+            query: &'static str,
+            source: BareSource,
+        }
+        #[derive(Serialize)]
+        struct BareSource {
+            r#type: &'static str,
+            root: &'static str,
+        }
+        let Request::Open {
+            source, options, ..
+        } = round_trip(&Bare {
+            r#type: "open",
+            request_id: 1,
+            session_id: 2,
+            revision: 0,
+            query: "needle",
+            source: BareSource {
+                r#type: "grep",
+                root: "C:\\src\\repo",
+            },
+        })
+        .await
+        else {
+            panic!("expected open");
+        };
+        let Source::Grep {
+            root,
+            options: files,
+        } = source
+        else {
+            panic!("expected a grep source");
+        };
+        assert_eq!(root, "C:\\src\\repo");
+        assert!(files.hidden.is_none() && files.respect_ignore.is_none());
+        assert!(options.limit.is_none());
+
+        let Source::Grep { options: files, .. } = round_trip(&Source::Grep {
+            root: "/repo".into(),
+            options: FileOptions {
+                hidden: Some(true),
+                respect_ignore: Some(false),
+            },
+        })
+        .await
+        else {
+            panic!("expected a grep source");
+        };
+        assert_eq!(files.hidden, Some(true));
+        assert_eq!(files.respect_ignore, Some(false));
+    }
+
+    #[tokio::test]
+    async fn preview_request_round_trips_with_optional_window() {
+        let Request::Preview {
+            request_id,
+            session_id,
+            path,
+            line,
+            before,
+            after,
+        } = round_trip(&Request::Preview {
+            request_id: 7,
+            session_id: 3,
+            path: "C:\\repo\\src\\main.rs".into(),
+            line: Some(42),
+            before: None,
+            after: Some(5),
+        })
+        .await
+        else {
+            panic!("expected preview");
+        };
+        assert_eq!((request_id, session_id, line), (7, 3, Some(42)));
+        assert_eq!(path, "C:\\repo\\src\\main.rs");
+        assert_eq!((before, after), (None, Some(5)));
+
+        // Optional keys may be omitted entirely by the client.
+        #[derive(Serialize)]
+        struct Bare {
+            r#type: &'static str,
+            request_id: u64,
+            session_id: u64,
+            path: &'static str,
+        }
+        let Request::Preview {
+            line,
+            before,
+            after,
+            ..
+        } = round_trip(&Bare {
+            r#type: "preview",
+            request_id: 1,
+            session_id: 1,
+            path: "a.txt",
+        })
+        .await
+        else {
+            panic!("expected preview");
+        };
+        assert_eq!((line, before, after), (None, None, None));
+    }
+
+    #[tokio::test]
+    async fn rejects_preview_without_a_path() {
+        #[derive(Serialize)]
+        struct Bad {
+            r#type: &'static str,
+            request_id: u64,
+            session_id: u64,
+        }
+        let mut bytes = Vec::new();
+        write_frame(
+            &mut bytes,
+            &Bad {
+                r#type: "preview",
+                request_id: 1,
+                session_id: 1,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            read_frame::<_, Request>(&mut bytes.as_slice())
+                .await
+                .is_err()
+        );
+    }
+
+    fn candidate(id: u64, location: Option<Location>) -> SearchMatch {
+        SearchMatch {
+            candidate: Arc::new(Candidate {
+                id,
+                text: "a.rs:3: hit".into(),
+                value: b"/r/a.rs".to_vec(),
+                size: None,
+                modified: None,
+                location,
+            }),
+            score: 0,
+            kind: MatchKind::Regex,
+            ranges: vec![(9, 12)],
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_matches_carry_a_location_only_for_grep() {
+        let snapshot = Snapshot {
+            revision: 1,
+            history_revision: 0,
+            query: "hit".into(),
+            discovering: false,
+            matching: false,
+            candidates: 2,
+            matched: 2,
+            results: vec![
+                candidate(1, Some(Location { line: 3, column: 5 })),
+                candidate(2, None),
+            ],
+            error: None,
+        };
+        let mut bytes = Vec::new();
+        write_frame(
+            &mut bytes,
+            &Event::Snapshot {
+                session_id: 1,
+                revision: 1,
+                snapshot: SnapshotData::from(&snapshot),
+            },
+        )
+        .await
+        .unwrap();
+        #[derive(Deserialize)]
+        struct Wire {
+            snapshot: WireSnapshot,
+        }
+        #[derive(Deserialize)]
+        struct WireSnapshot {
+            results: Vec<HashMap<String, serde::de::IgnoredAny>>,
+        }
+        let wire: Wire = read_frame(&mut bytes.as_slice()).await.unwrap().unwrap();
+        let keys = |index: usize| {
+            let mut keys: Vec<_> = wire.snapshot.results[index].keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert!(keys(0).iter().any(|key| key == "line"));
+        assert!(keys(0).iter().any(|key| key == "column"));
+        assert!(!keys(1).iter().any(|key| key == "line" || key == "column"));
+    }
+
+    #[tokio::test]
+    async fn preview_event_serializes_every_field() {
+        let preview = Preview {
+            path: "C:\\repo\\a.rs".into(),
+            start_line: 8,
+            lines: vec!["one".into(), "two".into()],
+            focus: Some(9),
+            truncated: true,
+            binary: false,
+            error: None,
+        };
+        let mut bytes = Vec::new();
+        write_frame(
+            &mut bytes,
+            &Event::Preview {
+                request_id: 4,
+                session_id: 2,
+                preview: &preview,
+            },
+        )
+        .await
+        .unwrap();
+        #[derive(Deserialize)]
+        struct Wire {
+            r#type: String,
+            request_id: u64,
+            session_id: u64,
+            preview: WirePreview,
+        }
+        #[derive(Deserialize)]
+        struct WirePreview {
+            path: String,
+            start_line: u32,
+            lines: Vec<String>,
+            focus: Option<u32>,
+            truncated: bool,
+            binary: bool,
+            error: Option<String>,
+        }
+        let wire: Wire = read_frame(&mut bytes.as_slice()).await.unwrap().unwrap();
+        assert_eq!(wire.r#type, "preview");
+        assert_eq!((wire.request_id, wire.session_id), (4, 2));
+        assert_eq!(wire.preview.path, preview.path);
+        assert_eq!(wire.preview.start_line, 8);
+        assert_eq!(wire.preview.lines, preview.lines);
+        assert_eq!(wire.preview.focus, Some(9));
+        assert!(wire.preview.truncated && !wire.preview.binary);
+        assert!(wire.preview.error.is_none());
     }
 }

@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, ensure};
-use kiri_core::{CaseSensitivity, FilesOptions, MatcherMode, SessionOptions, SortOrder};
+use kiri_core::{
+    CaseSensitivity, FilesOptions, GrepOptions, MatcherMode, SessionOptions, SortOrder,
+};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
@@ -109,6 +111,21 @@ impl Config {
                     .or(overrides.and_then(|p| p.max_results))
                     .unwrap_or(self.max_results),
             ),
+        }
+    }
+
+    /// Live grep options for the `grep` picker: its matcher, case and result limit
+    /// overrides, with file discovery settings shared with the files picker.
+    pub fn grep_options(&self, root: PathBuf, query: String, limit: Option<usize>) -> GrepOptions {
+        let session = self.session_options("grep", query, limit);
+        GrepOptions {
+            root,
+            query: session.query,
+            matcher: session.matcher,
+            case_sensitive: session.case_sensitive,
+            files: self.files.clone(),
+            limit: session.limit.unwrap_or(self.max_results),
+            ..Default::default()
         }
     }
 

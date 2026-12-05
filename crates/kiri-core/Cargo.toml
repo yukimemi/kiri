@@ -8,6 +8,8 @@ description = "Progressive asynchronous search engine for kiri"
 
 [dependencies]
 ignore.workspace = true
+grep-regex.workspace = true
+grep-searcher.workspace = true
 nucleo-matcher.workspace = true
 regex.workspace = true
 kiri-migemo = { path = "../kiri-migemo", version = "0.1.1" }

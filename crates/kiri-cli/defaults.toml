@@ -21,6 +21,10 @@ enabled = true
 half_life_days = 7.0
 max_entries = 100000
 
+[pickers.grep]
+# Live grep stops after this many matching lines.
+max_results = 1000
+
 # Override search options for an individual picker, for example:
 # [pickers.files.sorter]
 # empty_query_order = "path"

@@ -1,4 +1,6 @@
+mod grep;
 mod matcher;
+mod preview;
 mod provider;
 mod session;
 mod sorter;
@@ -6,7 +8,9 @@ mod sorter;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
 
+pub use grep::{GrepOptions, GrepSession};
 pub use matcher::{CaseSensitivity, MatcherMode};
+pub use preview::{Preview, PreviewOptions, preview, preview_blocking};
 pub use provider::{FilesOptions, ProviderEvent, spawn_files};
 pub use session::{Session, SessionOptions};
 pub use sorter::SortOrder;
@@ -30,6 +34,13 @@ impl CandidateInput {
     }
 }
 
+/// A position inside a candidate's file (1-based line, 1-based byte column).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Location {
+    pub line: u32,
+    pub column: u32,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Candidate {
     pub id: u64,
@@ -37,6 +48,8 @@ pub struct Candidate {
     pub value: Vec<u8>,
     pub size: Option<u64>,
     pub modified: Option<i64>,
+    /// Set by providers whose candidates point into a file (live grep).
+    pub location: Option<Location>,
 }
 
 impl Candidate {
@@ -47,6 +60,7 @@ impl Candidate {
             value: input.value,
             size: input.size,
             modified: input.modified,
+            location: None,
         }
     }
 }
