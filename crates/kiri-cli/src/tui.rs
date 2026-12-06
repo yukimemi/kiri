@@ -12,7 +12,10 @@ use crossterm::{
     cursor::{Hide, Show},
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    terminal::{
+        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+        enable_raw_mode,
+    },
 };
 use kiri_core::{Candidate, SearchMatch, Snapshot};
 use ratatui::{
@@ -40,8 +43,13 @@ impl TerminalGuard {
         enable_raw_mode()
             .context("enabling terminal input (use --filter for non-interactive input)")?;
         let guard = Self;
-        execute!(io::stderr(), EnterAlternateScreen, Hide)
-            .context("opening interactive terminal")?;
+        execute!(
+            io::stderr(),
+            EnterAlternateScreen,
+            Clear(ClearType::All),
+            Hide
+        )
+        .context("opening interactive terminal")?;
         Ok(guard)
     }
 }
@@ -421,7 +429,6 @@ pub(crate) fn run(
 ) -> Result<Option<Vec<Arc<Candidate>>>> {
     let _guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stderr()))?;
-    terminal.clear()?;
     let mut snapshots = search.subscribe();
     let pane = previewable.then(|| Pane::new(Handle::current()));
     let mut finder = Finder::new(snapshots.borrow_and_update().clone(), multi, pane);
