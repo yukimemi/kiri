@@ -96,11 +96,13 @@ fn read_history(connection: &Connection, config: &HistoryConfig, now: i64) -> Re
     let half_life = half_life(config);
     let rows = statement.query_map([i64::try_from(config.max_entries)?], |row| {
         let last_selected = row.get(1)?;
+        let frequency: i64 = row.get(2)?;
         Ok((
             row.get(0)?,
             HistoryStats {
                 last_selected,
-                frequency: row.get(2)?,
+                frequency: u64::try_from(frequency)
+                    .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(2, frequency))?,
                 frecency: decay(row.get(3)?, last_selected, now, half_life),
             },
         ))
@@ -220,6 +222,24 @@ mod tests {
         let count: i64 =
             connection.query_row("SELECT COUNT(*) FROM selections", [], |row| row.get(0))?;
         assert_eq!(count, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_negative_history_frequency() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let settings = config(dir.path().join("history.sqlite3"));
+        let connection = open(&settings.database_path()?)?;
+        connection.execute(
+            "INSERT INTO selections VALUES (?1, 10, -1, 1.0)",
+            [b"invalid".as_slice()],
+        )?;
+        assert!(matches!(
+            read_history(&connection, &settings, 10)
+                .expect_err("negative frequency must be rejected")
+                .downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::IntegralValueOutOfRange(2, -1))
+        ));
         Ok(())
     }
 
