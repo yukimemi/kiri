@@ -1,6 +1,7 @@
 use crate::config::HistoryConfig;
 use anyhow::{Context, Result, ensure};
 use kiri_core::{HistoryMap, HistoryStats};
+use kiri_protocol::{ResumeState, Source};
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -66,7 +67,11 @@ fn open(path: &Path) -> Result<Connection> {
             frecency REAL NOT NULL
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS selections_recency
-            ON selections (last_selected DESC, frequency DESC, value ASC);",
+            ON selections (last_selected DESC, frequency DESC, value ASC);
+        CREATE TABLE IF NOT EXISTS resume (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            state BLOB NOT NULL
+        );",
     )?;
     Ok(connection)
 }
@@ -178,6 +183,66 @@ pub async fn record(config: &HistoryConfig, values: Vec<Vec<u8>>) -> Result<()> 
     .await
 }
 
+fn validate_resume(state: &ResumeState) -> Result<()> {
+    let root = match &state.source {
+        Source::Files { root, .. } | Source::Grep { root, .. } => root,
+        Source::Items { .. } => anyhow::bail!("custom items cannot be persisted for resume"),
+    };
+    ensure!(
+        Path::new(root).is_absolute(),
+        "resume root must be absolute"
+    );
+    ensure!(
+        state.options.limit.is_none_or(|limit| limit > 0),
+        "resume limit must be positive"
+    );
+    ensure!(
+        state
+            .options
+            .history_weight
+            .is_none_or(|weight| (0.0..=1.0).contains(&weight)),
+        "resume history_weight must be between 0 and 1"
+    );
+    Ok(())
+}
+
+pub async fn save_resume(config: &HistoryConfig, state: ResumeState) -> Result<()> {
+    if !config.resume_enabled() {
+        return Ok(());
+    }
+    validate_resume(&state)?;
+    with_database(config, move |_, connection| {
+        let encoded = rmp_serde::to_vec_named(&state)?;
+        connection.execute(
+            "INSERT INTO resume (id, state) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET state = excluded.state",
+            [encoded],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+pub async fn load_resume(config: &HistoryConfig) -> Result<Option<ResumeState>> {
+    if !config.resume_enabled() {
+        return Ok(None);
+    }
+    with_database(config, |_, connection| {
+        let encoded: Option<Vec<u8>> = connection
+            .query_row("SELECT state FROM resume WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let Some(encoded) = encoded else {
+            return Ok(None);
+        };
+        let state = rmp_serde::from_slice(&encoded)?;
+        validate_resume(&state)?;
+        Ok(Some(state))
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,10 +251,107 @@ mod tests {
     fn config(path: PathBuf) -> HistoryConfig {
         HistoryConfig {
             enabled: true,
+            resume: true,
             path: Some(path),
             half_life_days: 1.0,
             max_entries: 100,
         }
+    }
+
+    fn resume_state(root: &Path) -> ResumeState {
+        ResumeState {
+            source: Source::Grep {
+                root: root.to_str().unwrap().into(),
+                options: kiri_protocol::FileOptions {
+                    hidden: Some(true),
+                    respect_ignore: Some(false),
+                },
+            },
+            query: "議事録".into(),
+            options: kiri_protocol::SearchOptions {
+                matcher: Some(kiri_core::MatcherMode::Regex),
+                limit: Some(10),
+                ..Default::default()
+            },
+            selected: Some(kiri_protocol::ResumeSelection {
+                value: root.join("日本語.txt").to_str().unwrap().into(),
+                line: Some(3),
+                column: Some(7),
+            }),
+            preview: Some(false),
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_persists_latest_search_without_recording_a_selection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let settings = config(dir.path().join("history.sqlite3"));
+        assert!(load_resume(&settings).await?.is_none());
+        let state = resume_state(dir.path());
+        let selected = state.selected.clone();
+        save_resume(&settings, state).await?;
+        let restored = load_resume(&settings).await?.unwrap();
+        let Source::Grep { root, options } = restored.source else {
+            panic!("expected grep");
+        };
+        assert_eq!(Path::new(&root), dir.path());
+        assert_eq!(options.hidden, Some(true));
+        assert_eq!(options.respect_ignore, Some(false));
+        assert_eq!(restored.query, "議事録");
+        assert!(matches!(
+            restored.options.matcher,
+            Some(kiri_core::MatcherMode::Regex)
+        ));
+        assert_eq!(restored.options.limit, Some(10));
+        assert_eq!(restored.selected, selected);
+        assert_eq!(restored.preview, Some(false));
+
+        let mut next = resume_state(dir.path());
+        next.source = Source::Files {
+            root,
+            options: Default::default(),
+        };
+        next.query = "new".into();
+        next.selected = None;
+        save_resume(&settings, next).await?;
+        let restored = load_resume(&settings).await?.unwrap();
+        assert!(matches!(restored.source, Source::Files { .. }));
+        assert_eq!(restored.query, "new");
+        assert!(restored.selected.is_none());
+        assert!(load(&settings).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_non_file_sources_without_overwriting_saved_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let settings = config(dir.path().join("history.sqlite3"));
+        save_resume(&settings, resume_state(dir.path())).await?;
+        let mut invalid = resume_state(dir.path());
+        invalid.source = Source::Items { items: vec![] };
+        assert!(save_resume(&settings, invalid).await.is_err());
+        assert!(matches!(
+            load_resume(&settings).await?.unwrap().source,
+            Source::Grep { .. }
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabled_resume_never_writes_or_reads_search_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("history.sqlite3");
+        let mut settings = config(path.clone());
+        settings.resume = false;
+        save_resume(&settings, resume_state(dir.path())).await?;
+        assert!(load_resume(&settings).await?.is_none());
+        assert!(!path.exists());
+        settings.resume = true;
+        settings.enabled = false;
+        save_resume(&settings, resume_state(dir.path())).await?;
+        assert!(load_resume(&settings).await?.is_none());
+        assert!(!path.exists());
+        Ok(())
     }
 
     #[test]

@@ -17,6 +17,8 @@ metadata = false
 
 [history]
 enabled = true
+# Persist the latest interactive file/grep query and selection for resume.
+resume = true
 # path defaults to the platform's local data directory, kiri/history.sqlite3.
 half_life_days = 7.0
 max_entries = 100000

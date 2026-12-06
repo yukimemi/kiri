@@ -63,12 +63,17 @@ pub struct UpdateConfig {
 #[serde(deny_unknown_fields)]
 pub struct HistoryConfig {
     pub enabled: bool,
+    pub resume: bool,
     pub path: Option<PathBuf>,
     pub half_life_days: f64,
     pub max_entries: usize,
 }
 
 impl HistoryConfig {
+    pub(crate) fn resume_enabled(&self) -> bool {
+        self.enabled && self.resume
+    }
+
     pub(crate) fn database_path(&self) -> Result<PathBuf> {
         match &self.path {
             Some(path) => expand_home(path),

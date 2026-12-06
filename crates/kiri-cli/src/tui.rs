@@ -18,6 +18,7 @@ use crossterm::{
     },
 };
 use kiri_core::{Candidate, SearchMatch, Snapshot};
+use kiri_protocol::ResumeSelection;
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
@@ -143,12 +144,21 @@ struct Selection {
     index: Option<usize>,
     // Until navigation/marking, follow the best match rather than pinning the first result.
     anchor: Option<u64>,
+    // Keep the saved identity throughout the initial query's progressive results.
+    resume: Option<ResumeSelection>,
 }
 
 impl Selection {
     fn refresh(&mut self, results: &[SearchMatch]) {
         self.index = if results.is_empty() {
             None
+        } else if let Some(saved) = &self.resume {
+            Some(
+                results
+                    .iter()
+                    .position(|r| matches_resume(saved, &r.candidate))
+                    .unwrap_or(0),
+            )
         } else if let Some(id) = self.anchor {
             Some(
                 results
@@ -169,9 +179,32 @@ impl Selection {
                 .saturating_add_signed(delta)
                 .min(results.len() - 1);
             self.index = Some(index);
+            self.resume = None;
             self.anchor = Some(results[index].candidate.id);
         }
     }
+}
+
+fn matches_resume(saved: &ResumeSelection, candidate: &Candidate) -> bool {
+    candidate.value == saved.value.as_bytes()
+        && candidate.location.map(|loc| loc.line) == saved.line
+        && candidate.location.map(|loc| loc.column) == saved.column
+}
+
+fn resume_selection(candidate: &Candidate) -> Option<ResumeSelection> {
+    Some(ResumeSelection {
+        value: std::str::from_utf8(&candidate.value).ok()?.to_owned(),
+        line: candidate.location.map(|loc| loc.line),
+        column: candidate.location.map(|loc| loc.column),
+    })
+}
+
+pub(crate) struct Outcome {
+    pub query: String,
+    pub selected: Option<ResumeSelection>,
+    pub preview: Option<bool>,
+    pub accepted: Option<Vec<Arc<Candidate>>>,
+    pub savable: bool,
 }
 
 struct Finder {
@@ -188,8 +221,16 @@ struct Finder {
 }
 
 impl Finder {
-    fn new(snapshot: Arc<Snapshot>, multi: bool, pane: Option<Pane>) -> Self {
-        let mut selection = Selection::default();
+    fn new(
+        snapshot: Arc<Snapshot>,
+        multi: bool,
+        pane: Option<Pane>,
+        resume: Option<ResumeSelection>,
+    ) -> Self {
+        let mut selection = Selection {
+            resume,
+            ..Default::default()
+        };
         selection.refresh(&snapshot.results);
         Self {
             query: Query::new(snapshot.query.clone()),
@@ -217,6 +258,7 @@ impl Finder {
         self.revision = search.set_query(self.query.text.clone());
         // Never render or accept results for the previous query revision.
         self.snapshot = None;
+        self.selection.resume = None;
     }
 
     /// Point the pane at the selected candidate for this snapshot revision and
@@ -264,6 +306,23 @@ impl Finder {
         }
         let item = self.snapshot.as_ref()?.results.get(self.selection.index?)?;
         Some(vec![item.candidate.clone()])
+    }
+
+    fn outcome(self, accepted: Option<Vec<Arc<Candidate>>>) -> Outcome {
+        let selected = self.snapshot.as_ref().and_then(|snapshot| {
+            let candidate = &snapshot.results.get(self.selection.index?)?.candidate;
+            resume_selection(candidate)
+        });
+        Outcome {
+            query: self.query.text,
+            selected,
+            preview: self.pane.as_ref().map_or(Some(false), Pane::preference),
+            accepted,
+            savable: self
+                .snapshot
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.error.is_none()),
+        }
     }
 
     fn draw(&mut self, frame: &mut Frame) {
@@ -426,12 +485,14 @@ pub(crate) fn run(
     mut history: Option<HistoryReceiver>,
     multi: bool,
     previewable: bool,
-) -> Result<Option<Vec<Arc<Candidate>>>> {
+    preview: Option<bool>,
+    selected: Option<ResumeSelection>,
+) -> Result<Outcome> {
     let _guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stderr()))?;
     let mut snapshots = search.subscribe();
-    let pane = previewable.then(|| Pane::new(Handle::current()));
-    let mut finder = Finder::new(snapshots.borrow_and_update().clone(), multi, pane);
+    let pane = previewable.then(|| Pane::new(Handle::current(), preview));
+    let mut finder = Finder::new(snapshots.borrow_and_update().clone(), multi, pane, selected);
     let mut redraw = true;
     loop {
         if let Some(receiver) = history.as_mut() {
@@ -472,11 +533,11 @@ pub(crate) fn run(
                 let control = key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT);
                 match key.code {
-                    KeyCode::Esc => return Ok(None),
-                    KeyCode::Char('c') if control => return Ok(None),
+                    KeyCode::Esc => return Ok(finder.outcome(None)),
+                    KeyCode::Char('c') if control => return Ok(finder.outcome(None)),
                     KeyCode::Enter => {
                         if let Some(values) = finder.accept() {
-                            return Ok(Some(values));
+                            return Ok(finder.outcome(Some(values)));
                         }
                     }
                     KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
@@ -565,6 +626,62 @@ mod tests {
         selection.refresh(&[result(2)]);
         selection.refresh(&[result(1), result(2)]);
         assert_eq!(selection.index, Some(0));
+    }
+
+    #[test]
+    fn restores_hit_only_when_path_line_and_column_match() {
+        let hit = |id, line, column| {
+            let mut result = result(id);
+            let candidate = Arc::get_mut(&mut result.candidate).unwrap();
+            candidate.value = b"file.rs".to_vec();
+            candidate.location = Some(kiri_core::Location { line, column });
+            result
+        };
+        let mut selection = Selection {
+            resume: resume_selection(&hit(4, 7, 2).candidate),
+            ..Default::default()
+        };
+        selection.refresh(&[result(4), hit(8, 7, 3)]);
+        assert_eq!(selection.index, Some(0));
+        selection.refresh(&[hit(7, 6, 2), hit(8, 7, 3), hit(9, 7, 2)]);
+        assert_eq!(selection.index, Some(2));
+        selection.refresh(&[hit(9, 7, 2), hit(8, 7, 3)]);
+        assert_eq!(selection.index, Some(0));
+        selection.refresh(&[hit(8, 7, 3)]);
+        selection.refresh(&[hit(8, 7, 3), hit(9, 7, 2)]);
+        assert_eq!(selection.index, Some(1));
+        // Manual navigation supersedes the saved identity.
+        selection.navigate(&[hit(8, 7, 3), hit(9, 7, 2)], -1);
+        selection.refresh(&[hit(9, 7, 2), hit(8, 7, 3)]);
+        assert_eq!(selection.index, Some(1));
+    }
+
+    #[tokio::test]
+    async fn does_not_save_selection_from_the_previous_query() {
+        let (session, _input) = kiri_core::Session::start(kiri_core::SessionOptions::default());
+        let snapshot = Arc::new(Snapshot {
+            revision: 0,
+            history_revision: 0,
+            query: String::new(),
+            discovering: true,
+            matching: false,
+            candidates: 1,
+            matched: 1,
+            results: vec![result(1)],
+            error: None,
+        });
+        let mut finder = Finder::new(
+            snapshot.clone(),
+            false,
+            None,
+            resume_selection(&snapshot.results[0].candidate),
+        );
+        finder.query.insert("new");
+        finder.set_query(&session);
+        assert!(!finder.update(snapshot));
+        let outcome = finder.outcome(None);
+        assert_eq!(outcome.query, "new");
+        assert!(outcome.selected.is_none());
     }
 
     #[test]

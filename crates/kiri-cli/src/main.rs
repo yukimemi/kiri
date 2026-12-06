@@ -15,9 +15,10 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use kiri_core::{
-    Candidate, CandidateInput, GrepSession, HistoryMap, MatcherMode, ProviderEvent, Session,
-    Snapshot, SortOrder, spawn_files,
+    Candidate, CandidateInput, FilesOptions, GrepOptions, GrepSession, HistoryMap, MatcherMode,
+    ProviderEvent, Session, SessionOptions, Snapshot, SortOrder, spawn_files,
 };
+use kiri_protocol::{FileOptions, ResumeSelection, ResumeState, SearchOptions, Source};
 use tokio::sync::{mpsc, oneshot, watch};
 
 #[derive(Parser)]
@@ -66,6 +67,8 @@ enum Command {
     ///
     /// Prints `path:line:column:text` for each selected hit.
     Grep { root: Option<PathBuf> },
+    /// Resume the most recently saved interactive files or grep picker.
+    Resume,
     /// Update kiri to the latest GitHub release.
     ///
     /// Detects how kiri was installed (cargo install / direct binary / dev build)
@@ -156,7 +159,8 @@ async fn run(args: Args) -> Result<u8> {
 }
 
 async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
-    let root = match args.command.take() {
+    let mut resume = None;
+    let (picker, root, file_overrides) = match args.command.take() {
         Some(Command::SelfUpdate { .. }) => {
             unreachable!("handled before loading the configuration")
         }
@@ -165,32 +169,83 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
             worker::run(config).await?;
             return Ok(0);
         }
-        Some(Command::Grep { root }) => return grep(args, config, root).await,
-        Some(Command::Files { root }) => Some(root.map_or_else(std::env::current_dir, Ok)?),
-        None if io::stdin().is_terminal() => Some(std::env::current_dir()?),
-        None => None,
+        Some(Command::Grep { root }) => (
+            "grep",
+            Some(root.map_or_else(std::env::current_dir, Ok)?),
+            FileOptions::default(),
+        ),
+        Some(Command::Files { root }) => (
+            "files",
+            Some(root.map_or_else(std::env::current_dir, Ok)?),
+            FileOptions::default(),
+        ),
+        Some(Command::Resume) => {
+            let state = history::load_resume(&config.history)
+                .await?
+                .context("no saved picker to resume")?;
+            let (picker, root, options) = match &state.source {
+                Source::Files { root, options } => ("files", root, options),
+                Source::Grep { root, options } => ("grep", root, options),
+                Source::Items { .. } => anyhow::bail!("cannot resume an items picker"),
+            };
+            let input = (picker, Some(PathBuf::from(root)), options.clone());
+            resume = Some(state);
+            input
+        }
+        None if io::stdin().is_terminal() => (
+            "files",
+            Some(std::env::current_dir()?),
+            FileOptions::default(),
+        ),
+        None => ("stdin", None, FileOptions::default()),
     };
-    let files = root.is_some();
+    // Both providers produce root-joined absolute candidate values.
+    let root = root
+        .map(std::path::absolute)
+        .transpose()
+        .context("resolving the search root")?;
     let filtering = args.filter.is_some();
-    let query = args.filter.or(args.query).unwrap_or_default();
-    let picker = if files { "files" } else { "stdin" };
-    let mut options = config.session_options(picker, query, args.limit);
-    if filtering {
-        // Configuration limits bound interactive rendering, not batch output.
-        options.limit = args.limit;
-    }
-    if let Some(matcher) = args.matcher {
-        options.matcher = matcher;
-    }
-    if let Some(sort) = args.sort {
-        options.empty_query_sort = sort.clone();
-        options.sort = sort;
-    }
+    let query_override = args.filter.take().or(args.query.take());
+    let (query, saved_options, selected, preview) = match resume {
+        Some(state) => {
+            let selected = if query_override.as_ref().is_none_or(|q| q == &state.query) {
+                state.selected
+            } else {
+                None
+            };
+            (
+                query_override.unwrap_or(state.query),
+                state.options,
+                selected,
+                state.preview,
+            )
+        }
+        None => (
+            query_override.unwrap_or_default(),
+            SearchOptions::default(),
+            None,
+            None,
+        ),
+    };
+    let options = resolve_options(&config, picker, query, &args, saved_options, filtering);
     let mut files_options = config.files.clone();
-    files_options.metadata |=
-        options.sort.needs_metadata() || options.empty_query_sort.needs_metadata();
-    let (session, input) = Session::start(options);
-    let history = if files && config.history.enabled {
+    if let Some(hidden) = file_overrides.hidden {
+        files_options.hidden = hidden;
+    }
+    if let Some(respect_ignore) = file_overrides.respect_ignore {
+        files_options.respect_ignore = respect_ignore;
+    }
+    if picker == "files" {
+        files_options.metadata |=
+            options.sort.needs_metadata() || options.empty_query_sort.needs_metadata();
+    }
+    let save = if !filtering && config.history.resume_enabled() {
+        root.as_ref()
+            .and_then(|root| new_resume(picker, root, &options, &files_options))
+    } else {
+        None
+    };
+    let history = if picker == "files" && config.history.enabled {
         let (tx, rx) = oneshot::channel();
         let history_config = config.history.clone();
         tokio::spawn(async move {
@@ -200,89 +255,210 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
     } else {
         None
     };
-    if let Some(root) = root {
-        spawn_files(root, files_options, input);
+    let result = if picker == "grep" {
+        let session = GrepSession::start(GrepOptions {
+            root: root.as_ref().expect("grep root").clone(),
+            query: options.query,
+            matcher: options.matcher,
+            case_sensitive: options.case_sensitive,
+            files: files_options,
+            limit: options.limit.unwrap_or(usize::MAX),
+            ..Default::default()
+        });
+        search_outcome(session, history, &args, filtering, true, preview, selected).await?
     } else {
-        // A blocking read can outlive the session, especially with a named pipe.
-        // A dedicated thread must not keep Tokio runtime shutdown waiting.
-        std::thread::Builder::new()
-            .name("kiri-stdin".into())
-            .spawn(move || read_stdin(io::stdin().lock(), args.read0, input))
-            .context("starting stdin reader")?;
-    }
-    if filtering {
-        let snapshot = filter(&session, history).await?;
-        drop(session);
-        if snapshot.results.is_empty() {
-            return Ok(1);
+        let (session, input) = Session::start(options);
+        if let Some(root) = &root {
+            spawn_files(root.clone(), files_options, input);
+        } else {
+            // A blocking read can outlive the session, especially with a named pipe.
+            // A dedicated thread must not keep Tokio runtime shutdown waiting.
+            let read0 = args.read0;
+            std::thread::Builder::new()
+                .name("kiri-stdin".into())
+                .spawn(move || read_stdin(io::stdin().lock(), read0, input))
+                .context("starting stdin reader")?;
         }
-        write_values(
-            io::stdout().lock(),
-            snapshot.results.iter().map(|item| &item.candidate.value),
-            args.print0,
-        )?;
-        return Ok(0);
-    }
-    let values = tui::run(&session, history, args.multi, files && !args.no_preview)?;
-    drop(session);
-    let Some(values) = values else {
-        return Ok(130);
-    };
-    write_values(
-        io::stdout().lock(),
-        values.iter().map(|item| &item.value),
-        args.print0,
-    )?;
-    if files && config.history.enabled {
-        history::record(
-            &config.history,
-            values.into_iter().map(|item| item.value.clone()).collect(),
+        search_outcome(
+            session,
+            history,
+            &args,
+            filtering,
+            root.is_some(),
+            preview,
+            selected,
         )
-        .await?;
+        .await?
+    };
+    let grep_root = if picker == "grep" {
+        root.as_deref()
+    } else {
+        None
+    };
+    match result {
+        SearchOutcome::Filtered(snapshot) => {
+            if snapshot.results.is_empty() {
+                return Ok(1);
+            }
+            print_candidates(
+                snapshot.results.iter().map(|item| &*item.candidate),
+                grep_root,
+                args.print0,
+            )?;
+            Ok(0)
+        }
+        SearchOutcome::Interactive(outcome) => {
+            let code = if let Some(values) = outcome.accepted {
+                print_candidates(values.iter().map(|item| &**item), grep_root, args.print0)?;
+                if picker == "files" && config.history.enabled {
+                    history::record(
+                        &config.history,
+                        values.into_iter().map(|item| item.value.clone()).collect(),
+                    )
+                    .await?;
+                }
+                0
+            } else {
+                130
+            };
+            if let Some(mut state) = save
+                && outcome.savable
+            {
+                state.query = outcome.query;
+                state.selected = outcome.selected;
+                state.preview = outcome.preview;
+                history::save_resume(&config.history, state).await?;
+            }
+            Ok(code)
+        }
     }
-    Ok(0)
 }
 
-/// Live grep: prints `path:line:column:text` records, as `--filter` output or the
-/// interactive selection. Hits never touch the selection history.
-async fn grep(args: Args, config: config::Config, root: Option<PathBuf>) -> Result<u8> {
-    // Hit values are root-joined paths: an absolute root makes them absolute.
-    let root = std::path::absolute(root.map_or_else(std::env::current_dir, Ok)?)
-        .context("resolving the search root")?;
-    let filtering = args.filter.is_some();
-    let query = args.filter.or(args.query).unwrap_or_default();
-    let mut options = config.grep_options(root.clone(), query, args.limit);
+fn resolve_options(
+    config: &config::Config,
+    picker: &str,
+    query: String,
+    args: &Args,
+    saved: SearchOptions,
+    filtering: bool,
+) -> SessionOptions {
+    let limit = args.limit.or(saved.limit);
+    let mut options = config.session_options(picker, query, limit);
     if filtering {
         // Configuration limits bound interactive rendering, not batch output.
-        options.limit = args.limit.unwrap_or(usize::MAX);
+        // A saved or explicitly requested limit still applies when resuming.
+        options.limit = limit;
     }
-    if let Some(matcher) = args.matcher {
+    if let Some(matcher) = args.matcher.or(saved.matcher) {
         options.matcher = matcher;
     }
-    let session = GrepSession::start(options);
-    let hits = if filtering {
-        let snapshot = filter(&session, None).await?;
-        snapshot
-            .results
-            .iter()
-            .map(|item| item.candidate.clone())
-            .collect()
-    } else {
-        match tui::run(&session, None, args.multi, !args.no_preview)? {
-            Some(hits) => hits,
-            None => return Ok(130),
-        }
-    };
-    drop(session);
-    if hits.is_empty() {
-        return Ok(1);
+    if let Some(case_sensitive) = saved.case_sensitive {
+        options.case_sensitive = case_sensitive;
     }
-    write_values(
-        io::stdout().lock(),
-        hits.iter().filter_map(|hit| grep_record(&root, hit)),
-        args.print0,
-    )?;
-    Ok(0)
+    if let Some(sort) = saved.sort {
+        options.empty_query_sort = sort.clone();
+        options.sort = sort;
+    }
+    if let Some(sort) = saved.empty_query_sort {
+        options.empty_query_sort = sort;
+    }
+    if let Some(sort) = &args.sort {
+        options.empty_query_sort = sort.clone();
+        options.sort = sort.clone();
+    }
+    if let Some(weight) = saved.history_weight {
+        options.history_weight = weight;
+    }
+    options
+}
+
+fn new_resume(
+    picker: &str,
+    root: &Path,
+    options: &SessionOptions,
+    files: &FilesOptions,
+) -> Option<ResumeState> {
+    let root = root.to_str()?.to_owned();
+    // A zero CLI limit has historically been allowed, but cannot be persisted.
+    if options.limit == Some(0) {
+        return None;
+    }
+    let file_options = FileOptions {
+        hidden: Some(files.hidden),
+        respect_ignore: Some(files.respect_ignore),
+    };
+    Some(ResumeState {
+        source: if picker == "grep" {
+            Source::Grep {
+                root,
+                options: file_options,
+            }
+        } else {
+            Source::Files {
+                root,
+                options: file_options,
+            }
+        },
+        query: String::new(),
+        options: SearchOptions {
+            matcher: Some(options.matcher),
+            case_sensitive: Some(options.case_sensitive),
+            sort: Some(options.sort.clone()),
+            empty_query_sort: Some(options.empty_query_sort.clone()),
+            history_weight: Some(options.history_weight),
+            limit: options.limit,
+        },
+        selected: None,
+        preview: None,
+    })
+}
+
+enum SearchOutcome {
+    Filtered(Arc<Snapshot>),
+    Interactive(tui::Outcome),
+}
+
+async fn search_outcome(
+    session: impl Search,
+    history: Option<HistoryReceiver>,
+    args: &Args,
+    filtering: bool,
+    previewable: bool,
+    preview: Option<bool>,
+    selected: Option<ResumeSelection>,
+) -> Result<SearchOutcome> {
+    if filtering {
+        Ok(SearchOutcome::Filtered(filter(&session, history).await?))
+    } else {
+        Ok(SearchOutcome::Interactive(tui::run(
+            &session,
+            history,
+            args.multi,
+            previewable && !args.no_preview,
+            preview,
+            selected,
+        )?))
+    }
+}
+
+fn print_candidates<'a>(
+    candidates: impl Iterator<Item = &'a Candidate>,
+    grep_root: Option<&Path>,
+    print0: bool,
+) -> io::Result<()> {
+    if let Some(root) = grep_root {
+        write_values(
+            io::stdout().lock(),
+            candidates.filter_map(|hit| grep_record(root, hit)),
+            print0,
+        )
+    } else {
+        write_values(
+            io::stdout().lock(),
+            candidates.map(|item| &item.value),
+            print0,
+        )
+    }
 }
 
 /// The path of a files/grep candidate value (the raw bytes of an OS path).
@@ -384,6 +560,62 @@ fn write_values<V: AsRef<[u8]>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn applies_explicit_cli_overrides_to_saved_search_options() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("kiri.toml");
+        std::fs::write(&path, "[sorter]\nhistory_weight = 0.4\n")?;
+        let config = config::load(Some(&path))?;
+        let args = Args::try_parse_from(["kiri", "resume", "--filter", "new"])?;
+        let saved = SearchOptions {
+            matcher: Some(MatcherMode::Exact),
+            case_sensitive: Some(kiri_core::CaseSensitivity::Respect),
+            sort: Some("alphabetical".parse().unwrap()),
+            empty_query_sort: Some("modified".parse().unwrap()),
+            history_weight: Some(0.7),
+            limit: Some(12),
+        };
+        let restored = resolve_options(&config, "files", "new".into(), &args, saved.clone(), true);
+        assert_eq!(restored.matcher, MatcherMode::Exact);
+        assert_eq!(restored.case_sensitive, kiri_core::CaseSensitivity::Respect);
+        assert_eq!(restored.sort, "alphabetical".parse().unwrap());
+        assert_eq!(restored.empty_query_sort, "modified".parse().unwrap());
+        assert_eq!(restored.history_weight, 0.7);
+        assert_eq!(restored.limit, Some(12));
+
+        let args = Args::try_parse_from([
+            "kiri",
+            "resume",
+            "--filter",
+            "new",
+            "--matcher",
+            "regex",
+            "--sort",
+            "score",
+            "--limit",
+            "3",
+        ])?;
+        let restored = resolve_options(&config, "files", "new".into(), &args, saved, true);
+        assert_eq!(restored.matcher, MatcherMode::Regex);
+        assert_eq!(restored.case_sensitive, kiri_core::CaseSensitivity::Respect);
+        assert_eq!(restored.sort, "score".parse().unwrap());
+        assert_eq!(restored.empty_query_sort, "score".parse().unwrap());
+        assert_eq!(restored.history_weight, 0.7);
+        assert_eq!(restored.limit, Some(3));
+
+        let args = Args::try_parse_from(["kiri", "resume", "--filter", "new"])?;
+        let restored = resolve_options(
+            &config,
+            "files",
+            "new".into(),
+            &args,
+            SearchOptions::default(),
+            true,
+        );
+        assert_eq!(restored.limit, None);
+        Ok(())
+    }
 
     fn read_records(bytes: &[u8], read0: bool) -> Vec<CandidateInput> {
         let (tx, mut rx) = mpsc::channel(10);

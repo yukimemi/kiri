@@ -6,7 +6,8 @@ use kiri_core::{
     SessionOptions, Snapshot, preview, spawn_files,
 };
 use kiri_protocol::{
-    Event, Request, SearchOptions, SnapshotData, Source, VERSION, read_frame, write_frame,
+    Event, Request, ResumeState, SearchOptions, SnapshotData, Source, VERSION, read_frame,
+    write_frame,
 };
 use tokio::{
     io::{self, AsyncWrite, AsyncWriteExt},
@@ -82,53 +83,90 @@ struct PreviewReply {
     preview: Preview,
 }
 
-struct Record {
-    request_id: u64,
-    session_id: u64,
-    values: Vec<Vec<u8>>,
+enum HistoryRequest {
+    Record {
+        request_id: u64,
+        session_id: u64,
+        values: Vec<Vec<u8>>,
+    },
+    SaveResume {
+        request_id: u64,
+        state: ResumeState,
+    },
+    LoadResume {
+        request_id: u64,
+    },
 }
 
 enum HistoryReply {
     Loaded(Arc<HistoryMap>),
-    Error {
-        request_id: Option<u64>,
-        session_id: Option<u64>,
-        message: String,
-    },
+    Event(Event<'static>),
 }
 
-// One history task serializes writes and refreshes all active file pickers.
-// Neither reading the database nor recording a selection blocks search startup.
+// One history task serializes database operations, including resume saves and
+// loads. Neither reading nor writing the database blocks active pickers.
 async fn history_task(
     config: HistoryConfig,
-    mut records: mpsc::Receiver<Record>,
+    mut requests: mpsc::Receiver<HistoryRequest>,
     replies: mpsc::Sender<HistoryReply>,
 ) {
     async fn refresh(config: &HistoryConfig, replies: &mpsc::Sender<HistoryReply>) {
         let reply = match history::load(config).await {
             Ok(map) => HistoryReply::Loaded(map),
-            Err(error) => HistoryReply::Error {
+            Err(error) => HistoryReply::Event(Event::Error {
                 request_id: None,
                 session_id: None,
                 message: format!("loading history: {error:#}"),
-            },
+            }),
         };
         let _ = replies.send(reply).await;
     }
-    refresh(&config, &replies).await;
-    while let Some(record) = records.recv().await {
-        match history::record(&config, record.values).await {
-            Ok(()) => refresh(&config, &replies).await,
-            Err(error) => {
-                let _ = replies
-                    .send(HistoryReply::Error {
-                        request_id: Some(record.request_id),
-                        session_id: Some(record.session_id),
-                        message: format!("recording history: {error:#}"),
-                    })
-                    .await;
+    if config.enabled {
+        refresh(&config, &replies).await;
+    }
+    while let Some(request) = requests.recv().await {
+        let event = match request {
+            HistoryRequest::Record {
+                request_id,
+                session_id,
+                values,
+            } => match history::record(&config, values).await {
+                Ok(()) => {
+                    refresh(&config, &replies).await;
+                    continue;
+                }
+                Err(error) => Event::Error {
+                    request_id: Some(request_id),
+                    session_id: Some(session_id),
+                    message: format!("recording history: {error:#}"),
+                },
+            },
+            HistoryRequest::SaveResume { request_id, state } => {
+                match history::save_resume(&config, state).await {
+                    Ok(()) => Event::Ack {
+                        request_id,
+                        session_id: None,
+                    },
+                    Err(error) => Event::Error {
+                        request_id: Some(request_id),
+                        session_id: None,
+                        message: format!("saving resume: {error:#}"),
+                    },
+                }
             }
-        }
+            HistoryRequest::LoadResume { request_id } => {
+                match history::load_resume(&config).await {
+                    Ok(state) => Event::Resume { request_id, state },
+                    Err(error) => Event::Error {
+                        request_id: Some(request_id),
+                        session_id: None,
+                        message: format!("loading resume: {error:#}"),
+                    },
+                }
+            }
+        };
+        // Keep draining requests if the worker stops receiving replies.
+        let _ = replies.send(HistoryReply::Event(event)).await;
     }
 }
 
@@ -137,11 +175,19 @@ struct Worker {
     sessions: HashMap<u64, ActiveSession>,
     notify: Arc<Notify>,
     history: Option<Arc<HistoryMap>>,
-    records: Option<mpsc::Sender<Record>>,
+    history_requests: mpsc::Sender<HistoryRequest>,
     previews: mpsc::Sender<PreviewReply>,
 }
 
 impl Worker {
+    fn enqueue_history(&self, request: HistoryRequest) -> Result<()> {
+        // Do not await a slow history task while serving other pickers
+        // (including its own reply queue).
+        self.history_requests
+            .try_send(request)
+            .map_err(|error| anyhow::anyhow!("history queue unavailable: {error}"))
+    }
+
     fn search_options(
         &self,
         picker: &str,
@@ -394,18 +440,12 @@ impl Worker {
             } => {
                 let result = match self.sessions.get(&session_id) {
                     Some(session) if session.engine.files().is_some() => {
-                        if let Some(records) = &self.records {
-                            // Do not await a slow history task while serving
-                            // other pickers (including its own reply queue).
-                            records
-                                .try_send(Record {
-                                    request_id,
-                                    session_id,
-                                    values: values.into_iter().map(String::into_bytes).collect(),
-                                })
-                                .map_err(|error| {
-                                    anyhow::anyhow!("history queue unavailable: {error}")
-                                })
+                        if self.config.history.enabled {
+                            self.enqueue_history(HistoryRequest::Record {
+                                request_id,
+                                session_id,
+                                values: values.into_iter().map(String::into_bytes).collect(),
+                            })
                         } else {
                             Ok(())
                         }
@@ -433,6 +473,19 @@ impl Worker {
             } => {
                 self.sessions.remove(&session_id);
                 (request_id, Some(session_id), Ok(()))
+            }
+            Request::SaveResume { request_id, state } => {
+                match self.enqueue_history(HistoryRequest::SaveResume { request_id, state }) {
+                    // Acknowledge only after the history task has saved it.
+                    Ok(()) => return Ok(true),
+                    Err(error) => (request_id, None, Err(error)),
+                }
+            }
+            Request::LoadResume { request_id } => {
+                match self.enqueue_history(HistoryRequest::LoadResume { request_id }) {
+                    Ok(()) => return Ok(true),
+                    Err(error) => (request_id, None, Err(error)),
+                }
             }
             Request::Shutdown { request_id } => {
                 write_frame(
@@ -509,21 +562,7 @@ impl Worker {
                 }
                 self.history = Some(history);
             }
-            HistoryReply::Error {
-                request_id,
-                session_id,
-                message,
-            } => {
-                write_frame(
-                    output,
-                    &Event::Error {
-                        request_id,
-                        session_id,
-                        message,
-                    },
-                )
-                .await?;
-            }
+            HistoryReply::Event(event) => write_frame(output, &event).await?,
         }
         Ok(())
     }
@@ -558,6 +597,7 @@ pub async fn run(config: Config) -> Result<()> {
                 &Event::Hello {
                     request_id,
                     version: VERSION,
+                    resume: config.history.resume_enabled(),
                 },
             )
             .await?;
@@ -592,25 +632,14 @@ pub async fn run(config: Config) -> Result<()> {
     }
     let (reply_tx, mut reply_rx) = mpsc::channel(16);
     let (preview_tx, mut preview_rx) = mpsc::channel(16);
-    let (records, history_handle) = if config.history.enabled {
-        let (tx, rx) = mpsc::channel(64);
-        (
-            Some(tx),
-            Some(tokio::spawn(history_task(
-                config.history.clone(),
-                rx,
-                reply_tx,
-            ))),
-        )
-    } else {
-        (None, None)
-    };
+    let (history_requests, history_rx) = mpsc::channel(64);
+    let history_handle = tokio::spawn(history_task(config.history.clone(), history_rx, reply_tx));
     let mut worker = Worker {
         config,
         sessions: HashMap::new(),
         notify: Arc::new(Notify::new()),
         history: None,
-        records,
+        history_requests,
         previews: preview_tx,
     };
     // Keep one read future alive across snapshot/history notifications. This
@@ -646,9 +675,222 @@ pub async fn run(config: Config) -> Result<()> {
     // the client closed its stdout or is no longer interested in replies.
     drop(worker);
     drop(reply_rx);
-    if let Some(handle) = history_handle {
-        handle.await?;
-    }
+    history_handle.await?;
     output.shutdown().await?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiri_protocol::FileOptions;
+
+    fn history_config(path: PathBuf) -> HistoryConfig {
+        HistoryConfig {
+            enabled: true,
+            resume: true,
+            path: Some(path),
+            half_life_days: 1.0,
+            max_entries: 100,
+        }
+    }
+
+    fn state(source: Source, query: &str) -> ResumeState {
+        ResumeState {
+            source,
+            query: query.into(),
+            options: SearchOptions::default(),
+            selected: None,
+            preview: Some(false),
+        }
+    }
+
+    async fn response(replies: &mut mpsc::Receiver<HistoryReply>) -> Event<'static> {
+        match replies.recv().await {
+            Some(HistoryReply::Event(event)) => event,
+            _ => panic!("expected history response"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_requests_are_ordered_and_invalid_saves_preserve_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = history_config(dir.path().join("history.sqlite3"));
+        let root = dir.path().to_string_lossy().into_owned();
+        let (requests, rx) = mpsc::channel(8);
+        let (tx, mut replies) = mpsc::channel(8);
+        let task = tokio::spawn(history_task(config.clone(), rx, tx));
+        assert!(matches!(
+            replies.recv().await,
+            Some(HistoryReply::Loaded(_))
+        ));
+
+        requests
+            .send(HistoryRequest::SaveResume {
+                request_id: 1,
+                state: state(
+                    Source::Files {
+                        root: root.clone(),
+                        options: FileOptions::default(),
+                    },
+                    "first",
+                ),
+            })
+            .await?;
+        requests
+            .send(HistoryRequest::LoadResume { request_id: 2 })
+            .await?;
+        assert!(matches!(
+            response(&mut replies).await,
+            Event::Ack {
+                request_id: 1,
+                session_id: None
+            }
+        ));
+        assert_eq!(history::load_resume(&config).await?.unwrap().query, "first");
+        assert!(matches!(
+            response(&mut replies).await,
+            Event::Resume { request_id: 2, state: Some(state) }
+                if state.query == "first" && matches!(state.source, Source::Files { .. })
+        ));
+
+        requests
+            .send(HistoryRequest::SaveResume {
+                request_id: 3,
+                state: state(
+                    Source::Grep {
+                        root,
+                        options: FileOptions::default(),
+                    },
+                    "second",
+                ),
+            })
+            .await?;
+        for (request_id, source) in [
+            (4, Source::Items { items: vec![] }),
+            (
+                5,
+                Source::Files {
+                    root: "relative".into(),
+                    options: FileOptions::default(),
+                },
+            ),
+        ] {
+            requests
+                .send(HistoryRequest::SaveResume {
+                    request_id,
+                    state: state(source, "invalid"),
+                })
+                .await?;
+        }
+        requests
+            .send(HistoryRequest::LoadResume { request_id: 6 })
+            .await?;
+        assert!(matches!(
+            response(&mut replies).await,
+            Event::Ack {
+                request_id: 3,
+                session_id: None
+            }
+        ));
+        assert!(matches!(
+            response(&mut replies).await,
+            Event::Error { request_id: Some(4), session_id: None, message }
+                if message.contains("custom items")
+        ));
+        assert!(matches!(
+            response(&mut replies).await,
+            Event::Error { request_id: Some(5), session_id: None, message }
+                if message.contains("absolute")
+        ));
+        assert!(matches!(
+            response(&mut replies).await,
+            Event::Resume { request_id: 6, state: Some(state) }
+                if state.query == "second" && matches!(state.source, Source::Grep { .. })
+        ));
+        drop(requests);
+        task.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabled_resume_is_a_noop() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = history_config(dir.path().join("history.sqlite3"));
+        let source = Source::Files {
+            root: dir.path().to_string_lossy().into_owned(),
+            options: FileOptions::default(),
+        };
+        history::save_resume(&config, state(source.clone(), "original")).await?;
+        for (enabled, resume) in [(false, true), (true, false)] {
+            let mut disabled = config.clone();
+            disabled.enabled = enabled;
+            disabled.resume = resume;
+            let (requests, rx) = mpsc::channel(2);
+            let (tx, mut replies) = mpsc::channel(3);
+            let task = tokio::spawn(history_task(disabled, rx, tx));
+            if enabled {
+                assert!(matches!(
+                    replies.recv().await,
+                    Some(HistoryReply::Loaded(_))
+                ));
+            }
+            requests
+                .send(HistoryRequest::SaveResume {
+                    request_id: 1,
+                    state: state(source.clone(), "disabled"),
+                })
+                .await?;
+            requests
+                .send(HistoryRequest::LoadResume { request_id: 2 })
+                .await?;
+            assert!(matches!(
+                response(&mut replies).await,
+                Event::Ack {
+                    request_id: 1,
+                    session_id: None
+                }
+            ));
+            assert!(matches!(
+                response(&mut replies).await,
+                Event::Resume {
+                    request_id: 2,
+                    state: None
+                }
+            ));
+            drop(requests);
+            task.await?;
+            assert_eq!(
+                history::load_resume(&config).await?.unwrap().query,
+                "original"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queued_resume_saves_survive_dropped_replies() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = history_config(dir.path().join("history.sqlite3"));
+        let source = Source::Files {
+            root: dir.path().to_string_lossy().into_owned(),
+            options: FileOptions::default(),
+        };
+        let (requests, rx) = mpsc::channel(2);
+        let (tx, replies) = mpsc::channel(1);
+        let task = tokio::spawn(history_task(config.clone(), rx, tx));
+        for (request_id, query) in [(1, "first"), (2, "last")] {
+            requests
+                .send(HistoryRequest::SaveResume {
+                    request_id,
+                    state: state(source.clone(), query),
+                })
+                .await?;
+        }
+        drop(requests);
+        drop(replies);
+        task.await?;
+        assert_eq!(history::load_resume(&config).await?.unwrap().query, "last");
+        Ok(())
+    }
 }

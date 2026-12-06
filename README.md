@@ -46,6 +46,24 @@ Every query change cancels the running search and starts a new parallel, streami
 
 The `files` and `grep` pickers show a file preview next to the list (hit line centered for grep) on terminals at least 100 columns wide. `Ctrl-O` toggles it, `Shift-Up` / `Shift-Down` scroll it, and `--no-preview` disables it. Previews read only the visible window, so large files stay instant.
 
+### Resume an interactive search
+
+```sh
+kiri files ~/src --query main
+# Close the finder with Escape, Ctrl-C, or Enter.
+kiri resume
+```
+
+`kiri resume` reopens the last interactive files or grep search, restoring
+its original directory, query, search options, selected path or grep hit
+(when still present), and preview preference. It searches again, so
+filesystem changes are reflected. Piped input and noninteractive `--filter`
+commands do not replace the saved search.
+
+The resume state survives process restarts in the shared local history
+database. Set `[history] resume = false` to stop saving or loading queries
+and resume state without disabling file selection ranking.
+
 ### Updating
 
 ```sh
@@ -77,6 +95,7 @@ empty_query_order = "recency:desc, alphabetical:asc"
 
 [history]
 enabled = true
+resume = true
 half_life_days = 7
 max_entries = 100000
 
@@ -84,7 +103,7 @@ max_entries = 100000
 order = "recency:desc, alphabetical:asc"
 ```
 
-Available sort keys: `score`, `recency`, `frequency`, `frecency`, `alphabetical`, `path`, `length`, `depth`, `modified`, `size`, `index`, `weighted`. History is shared between CLI and Neovim using a local SQLite database. Only confirmed file choices persist by default; piped or custom item text is not recorded.
+Available sort keys: `score`, `recency`, `frequency`, `frecency`, `alphabetical`, `path`, `length`, `depth`, `modified`, `size`, `index`, `weighted`. History is shared between CLI and Neovim using a local SQLite database. Only confirmed file choices contribute to ranking. The latest interactive file/grep search is saved separately for resume; piped or custom item text is not recorded.
 
 ## Development
 

@@ -60,13 +60,13 @@ pub(super) struct Pane {
 }
 
 impl Pane {
-    pub(super) fn new(handle: Handle) -> Self {
+    pub(super) fn new(handle: Handle, enabled: Option<bool>) -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
         Self {
             handle,
             sender,
             receiver,
-            enabled: None,
+            enabled,
             wanted: None,
             loaded: None,
             due: None,
@@ -83,8 +83,12 @@ impl Pane {
         }
     }
 
+    pub(super) fn preference(&self) -> Option<bool> {
+        self.enabled
+    }
+
     pub(super) fn toggle(&mut self, width: u16) {
-        self.enabled = Some(!self.visible(width));
+        self.enabled = Some(!self.enabled.unwrap_or(width >= AUTO_WIDTH));
     }
 
     pub(super) fn scroll_by(&mut self, delta: isize) {
@@ -366,8 +370,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restores_hidden_preference_without_disabling_the_toggle() {
+        let mut pane = Pane::new(Handle::current(), Some(false));
+        assert!(!pane.visible(120));
+        pane.toggle(120);
+        assert!(pane.visible(120));
+        assert!(!pane.visible(40));
+        assert_eq!(pane.preference(), Some(true));
+        pane.toggle(40);
+        assert!(!pane.visible(120));
+        assert_eq!(pane.preference(), Some(false));
+    }
+
+    #[tokio::test]
     async fn never_shows_a_result_for_a_superseded_selection_or_revision() {
-        let mut pane = Pane::new(Handle::current());
+        let mut pane = Pane::new(Handle::current(), None);
         let now = Instant::now();
         let a = candidate(1, "a.rs", Some(3));
         let b = candidate(2, "b.rs", Some(3));
@@ -401,7 +418,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("note.txt");
         std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
-        let mut pane = Pane::new(Handle::current());
+        let mut pane = Pane::new(Handle::current(), None);
         let start = Instant::now();
         let candidate = Candidate {
             value: path.as_os_str().as_encoded_bytes().to_vec(),
