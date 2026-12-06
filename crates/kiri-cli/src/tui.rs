@@ -309,10 +309,20 @@ impl Finder {
     }
 
     fn outcome(self, accepted: Option<Vec<Arc<Candidate>>>) -> Outcome {
-        let selected = self.snapshot.as_ref().and_then(|snapshot| {
-            let candidate = &snapshot.results.get(self.selection.index?)?.candidate;
-            resume_selection(candidate)
-        });
+        let selected = if accepted.is_none()
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.discovering || snapshot.matching)
+            && self.selection.resume.is_some()
+        {
+            self.selection.resume
+        } else {
+            self.snapshot.as_ref().and_then(|snapshot| {
+                let candidate = &snapshot.results.get(self.selection.index?)?.candidate;
+                resume_selection(candidate)
+            })
+        };
         Outcome {
             query: self.query.text,
             selected,
@@ -654,6 +664,34 @@ mod tests {
         selection.navigate(&[hit(8, 7, 3), hit(9, 7, 2)], -1);
         selection.refresh(&[hit(9, 7, 2), hit(8, 7, 3)]);
         assert_eq!(selection.index, Some(1));
+    }
+
+    #[test]
+    fn cancellation_keeps_pending_resume_selection_until_search_settles() {
+        let saved = resume_selection(&result(2).candidate);
+        let snapshot = |discovering| {
+            Arc::new(Snapshot {
+                revision: 0,
+                history_revision: 0,
+                query: String::new(),
+                discovering,
+                matching: false,
+                candidates: 1,
+                matched: 1,
+                results: vec![result(1)],
+                error: None,
+            })
+        };
+        let finder = Finder::new(snapshot(true), false, None, saved.clone());
+        assert_eq!(finder.outcome(None).selected, saved);
+
+        let mut finder = Finder::new(snapshot(true), false, None, saved.clone());
+        let accepted = finder.accept();
+        let fallback = resume_selection(&result(1).candidate);
+        assert_eq!(finder.outcome(accepted).selected, fallback);
+
+        let finder = Finder::new(snapshot(false), false, None, saved);
+        assert_eq!(finder.outcome(None).selected, fallback);
     }
 
     #[tokio::test]

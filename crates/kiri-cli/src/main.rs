@@ -308,19 +308,9 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
             Ok(0)
         }
         SearchOutcome::Interactive(outcome) => {
-            let code = if let Some(values) = outcome.accepted {
+            if let Some(values) = &outcome.accepted {
                 print_candidates(values.iter().map(|item| &**item), grep_root, args.print0)?;
-                if picker == "files" && config.history.enabled {
-                    history::record(
-                        &config.history,
-                        values.into_iter().map(|item| item.value.clone()).collect(),
-                    )
-                    .await?;
-                }
-                0
-            } else {
-                130
-            };
+            }
             if let Some(mut state) = save
                 && outcome.savable
             {
@@ -331,7 +321,18 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
                     eprintln!("kiri: saving resume state: {err:#}");
                 }
             }
-            Ok(code)
+            if let Some(values) = outcome.accepted {
+                if picker == "files" && config.history.enabled {
+                    history::record(
+                        &config.history,
+                        values.into_iter().map(|item| item.value.clone()).collect(),
+                    )
+                    .await?;
+                }
+                Ok(0)
+            } else {
+                Ok(130)
+            }
         }
     }
 }
