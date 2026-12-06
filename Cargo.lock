@@ -1542,7 +1542,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-cli"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1563,7 +1563,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-core"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "grep-regex",
  "grep-searcher",
@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-migemo"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "byteorder",
  "rand 0.10.4",
@@ -1588,7 +1588,7 @@ dependencies = [
 
 [[package]]
 name = "kiri-protocol"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "kiri-core",
