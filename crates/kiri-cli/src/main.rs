@@ -327,7 +327,9 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
                 state.query = outcome.query;
                 state.selected = outcome.selected;
                 state.preview = outcome.preview;
-                history::save_resume(&config.history, state).await?;
+                if let Err(err) = history::save_resume(&config.history, state).await {
+                    eprintln!("kiri: saving resume state: {err:#}");
+                }
             }
             Ok(code)
         }
