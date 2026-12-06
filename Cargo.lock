@@ -1552,6 +1552,7 @@ dependencies = [
  "kiri-core",
  "kiri-protocol",
  "ratatui",
+ "rmp-serde",
  "rusqlite",
  "serde",
  "tempfile",

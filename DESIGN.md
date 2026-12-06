@@ -69,6 +69,15 @@ Default nonempty query order: `score:desc, frecency:desc, alphabetical:asc`. Def
 
 Persist file selection history in bundled SQLite, with WAL, busy timeout, bounded retention, transactional updates and background read/write. Share across CLI and Neovim instances; use action identity (absolute path for files), not match text. Record only confirmed selections, not hover/preview. Do not persist arbitrary stdin/custom item values by default. Stats include count, most recent selection and exponentially decaying frequency, with configurable half-life in days. The same file can be found by different providers without duplicating file history.
 
+Resume stores one last interactive file/grep search in the same database,
+independently of ranking history. The state contains the source (absolute
+root and discovery options), query, search overrides, selected action identity
+(path and optional grep line/column), and preview preference. It never stores
+result snapshots, session IDs, or arbitrary item values. Reopen by starting a
+fresh session and resolve the selection as progressive results arrive.
+`history.resume` controls persistence; disabling `history.enabled` disables
+both ranking history and resume.
+
 ## Configuration
 
 Use teravars, embedded defaults, discovery of `config.toml`, sorted `config.*.toml`, `config.local.toml`, and includes/vars. A config file is optional. Prefer a pre-existing `~/.config/kiri` directory for cross-platform dotfiles; otherwise use the operating system's config directory. History belongs in local state/data (or an explicitly configured path). Effective precedence: defaults < merged config < picker override < invocation override. Sort chains are scalar strings so an overriding teravars source replaces rather than appends the order.
@@ -102,6 +111,15 @@ Interactive CLI accepts piped candidates or discovers files; stdout is reserved 
 Neovim displays a floating input and list (later preview), updates asynchronously, supports multiple selections/actions, and handles buffers/paths via Neovim APIs, not shell commands. Static and streaming custom providers share the engine interface. Only editor-specific code executes editor actions.
 
 Worker transport: stdio, MessagePack with a bounded u32 big-endian length prefix, version handshake, session IDs, query revisions, request/notification messages; no terminal output or logging on protocol stdout. Coalesce intermediate snapshots where necessary, but never lose terminal states or mix sessions. On EOF, cancel sessions and exit; reject malformed/oversize frames. IPC DTOs belong in kiri-protocol, not the engine.
+
+Resume is an additive v2 protocol extension. The hello reply advertises
+`resume: true` when enabled. A frontend sends `save_resume` with `state`
+(`source`, `query`, `options`, optional `selected` and `preview`) when an
+interactive file/grep picker closes. `load_resume` returns a `resume` event
+with `state` (nil when empty or disabled), correlated by request ID. Save
+acknowledgements follow committed writes, and requests are processed in order
+off the search loop. A frontend reopens the returned source using the existing
+`open` request and restores selection itself. Editor callbacks remain local.
 
 ## Implementation sequence
 

@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const VERSION: u32 = 2;
 pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct SearchOptions {
     pub matcher: Option<MatcherMode>,
     pub case_sensitive: Option<CaseSensitivity>,
@@ -20,19 +20,19 @@ pub struct SearchOptions {
     pub history_weight: Option<f64>,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct FileOptions {
     pub hidden: Option<bool>,
     pub respect_ignore: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Item {
     pub text: String,
     pub value: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Source {
     Files {
@@ -49,6 +49,26 @@ pub enum Source {
     Items {
         items: Vec<Item>,
     },
+}
+
+/// Stable selection identity across searches; candidate IDs are session-local.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ResumeSelection {
+    pub value: String,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+}
+
+/// A completed interactive files or grep picker's search state. Custom item
+/// sources and their editor callbacks are deliberately not persisted.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ResumeState {
+    pub source: Source,
+    pub query: String,
+    #[serde(default)]
+    pub options: SearchOptions,
+    pub selected: Option<ResumeSelection>,
+    pub preview: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -91,6 +111,13 @@ pub enum Request {
     Close {
         request_id: u64,
         session_id: u64,
+    },
+    SaveResume {
+        request_id: u64,
+        state: ResumeState,
+    },
+    LoadResume {
+        request_id: u64,
     },
     Shutdown {
         request_id: u64,
@@ -158,6 +185,8 @@ pub enum Event<'a> {
     Hello {
         request_id: u64,
         version: u32,
+        /// Whether the shared resume store is enabled (optional v2 extension).
+        resume: bool,
     },
     Ack {
         request_id: u64,
@@ -177,6 +206,10 @@ pub enum Event<'a> {
         request_id: u64,
         session_id: u64,
         preview: &'a Preview,
+    },
+    Resume {
+        request_id: u64,
+        state: Option<ResumeState>,
     },
 }
 
@@ -293,6 +326,61 @@ mod tests {
         let mut bytes = Vec::new();
         write_frame(&mut bytes, message).await.unwrap();
         read_frame(&mut bytes.as_slice()).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn resume_messages_preserve_search_and_selection() {
+        let state = ResumeState {
+            source: Source::Grep {
+                root: "/repo".into(),
+                options: FileOptions {
+                    hidden: Some(true),
+                    respect_ignore: None,
+                },
+            },
+            query: "needle".into(),
+            options: SearchOptions {
+                limit: Some(12),
+                ..Default::default()
+            },
+            selected: Some(ResumeSelection {
+                value: "/repo/a.txt".into(),
+                line: Some(2),
+                column: Some(4),
+            }),
+            preview: Some(false),
+        };
+        let Request::SaveResume { request_id, state } = round_trip(&Request::SaveResume {
+            request_id: 5,
+            state,
+        })
+        .await
+        else {
+            panic!("expected save_resume");
+        };
+        assert_eq!(request_id, 5);
+        #[derive(Deserialize)]
+        struct Reply {
+            r#type: String,
+            request_id: u64,
+            state: Option<ResumeState>,
+        }
+        let reply: Reply = round_trip(&Event::Resume {
+            request_id: 6,
+            state: Some(state),
+        })
+        .await;
+        assert_eq!(reply.r#type, "resume");
+        assert_eq!(reply.request_id, 6);
+        let state = reply.state.unwrap();
+        assert_eq!(state.query, "needle");
+        assert_eq!(state.options.limit, Some(12));
+        assert_eq!(state.preview, Some(false));
+        assert_eq!(state.selected.unwrap().column, Some(4));
+        assert!(matches!(
+            state.source,
+            Source::Grep { root, options } if root == "/repo" && options.hidden == Some(true)
+        ));
     }
 
     #[tokio::test]
