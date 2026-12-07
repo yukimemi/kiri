@@ -18,7 +18,7 @@ use kiri_core::{
     Candidate, CandidateInput, FilesOptions, GrepOptions, GrepSession, HistoryMap, MatcherMode,
     ProviderEvent, Session, SessionOptions, Snapshot, SortOrder, spawn_files,
 };
-use kiri_protocol::{FileOptions, ResumeSelection, ResumeState, SearchOptions, Source};
+use kiri_protocol::{FileOptions, ResumeState, SearchOptions, Source};
 use tokio::sync::{mpsc, oneshot, watch};
 
 #[derive(Parser)]
@@ -33,6 +33,9 @@ struct Args {
     /// Initial interactive query.
     #[arg(long, global = true)]
     query: Option<String>,
+    /// Start the interactive finder in Insert or Normal mode.
+    #[arg(long, global = true, value_enum)]
+    initial_mode: Option<config::InputMode>,
     /// Matcher: fuzzy, exact, migemo, regex, fuzzy_migemo, exact_migemo.
     #[arg(long, global = true)]
     matcher: Option<MatcherMode>,
@@ -255,6 +258,13 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
     } else {
         None
     };
+    let ui = tui::Options {
+        multi: args.multi,
+        previewable: root.is_some() && !args.no_preview,
+        preview,
+        selected,
+        initial_mode: args.initial_mode.unwrap_or(config.ui.initial_mode),
+    };
     let result = if picker == "grep" {
         let session = GrepSession::start(GrepOptions {
             root: root.as_ref().expect("grep root").clone(),
@@ -265,7 +275,7 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
             limit: options.limit.unwrap_or(usize::MAX),
             ..Default::default()
         });
-        search_outcome(session, history, &args, filtering, true, preview, selected).await?
+        search_outcome(session, history, filtering, ui).await?
     } else {
         let (session, input) = Session::start(options);
         if let Some(root) = &root {
@@ -279,16 +289,7 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
                 .spawn(move || read_stdin(io::stdin().lock(), read0, input))
                 .context("starting stdin reader")?;
         }
-        search_outcome(
-            session,
-            history,
-            &args,
-            filtering,
-            root.is_some(),
-            preview,
-            selected,
-        )
-        .await?
+        search_outcome(session, history, filtering, ui).await?
     };
     let grep_root = if picker == "grep" {
         root.as_deref()
@@ -424,23 +425,13 @@ enum SearchOutcome {
 async fn search_outcome(
     session: impl Search,
     history: Option<HistoryReceiver>,
-    args: &Args,
     filtering: bool,
-    previewable: bool,
-    preview: Option<bool>,
-    selected: Option<ResumeSelection>,
+    ui: tui::Options,
 ) -> Result<SearchOutcome> {
     if filtering {
         Ok(SearchOutcome::Filtered(filter(&session, history).await?))
     } else {
-        Ok(SearchOutcome::Interactive(tui::run(
-            &session,
-            history,
-            args.multi,
-            previewable && !args.no_preview,
-            preview,
-            selected,
-        )?))
+        Ok(SearchOutcome::Interactive(tui::run(&session, history, ui)?))
     }
 }
 

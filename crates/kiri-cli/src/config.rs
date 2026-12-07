@@ -20,6 +20,7 @@ pub struct Config {
     pub files: FilesOptions,
     pub history: HistoryConfig,
     pub update: UpdateConfig,
+    pub ui: UiConfig,
     #[serde(default)]
     pickers: HashMap<String, PickerOptions>,
 }
@@ -37,6 +38,19 @@ struct SorterOptions {
     order: SortOrder,
     empty_query_order: SortOrder,
     history_weight: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum InputMode {
+    Insert,
+    Normal,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiConfig {
+    pub initial_mode: InputMode,
 }
 
 /// What the background update check does after an interactive command.
@@ -349,6 +363,19 @@ empty_query_order = "modified"
         assert_eq!(config.update.mode, UpdateMode::Install);
         assert_eq!(config.update.check_interval.as_deref(), Some("6h"));
         fs::write(&path, "[update]\nmode = \"sometimes\"\n")?;
+        assert!(load(Some(&path)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn initial_mode_defaults_to_insert_and_can_be_overridden() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "")?;
+        assert_eq!(load(Some(&path))?.ui.initial_mode, InputMode::Insert);
+        fs::write(&path, "[ui]\ninitial_mode = \"normal\"\n")?;
+        assert_eq!(load(Some(&path))?.ui.initial_mode, InputMode::Normal);
+        fs::write(&path, "[ui]\ninitial_mode = \"invalid\"\n")?;
         assert!(load(Some(&path)).is_err());
         Ok(())
     }

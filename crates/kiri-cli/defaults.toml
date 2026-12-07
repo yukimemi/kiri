@@ -15,6 +15,9 @@ hidden = false
 respect_ignore = true
 metadata = false
 
+[ui]
+initial_mode = "insert"
+
 [history]
 enabled = true
 # Persist the latest interactive file/grep query and selection for resume.
