@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result};
 use crossterm::{
     cursor::{Hide, Show},
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{
         Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
@@ -30,7 +30,7 @@ use ratatui::{
 use tokio::{runtime::Handle, sync::oneshot::error::TryRecvError};
 use unicode_width::UnicodeWidthChar;
 
-use crate::{HistoryReceiver, Search};
+use crate::{HistoryReceiver, Search, config::InputMode};
 use preview::{Pane, SCROLL_STEP};
 
 struct TerminalGuard;
@@ -207,8 +207,26 @@ pub(crate) struct Outcome {
     pub savable: bool,
 }
 
+pub(crate) struct Options {
+    pub multi: bool,
+    pub previewable: bool,
+    pub preview: Option<bool>,
+    pub selected: Option<ResumeSelection>,
+    pub initial_mode: InputMode,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum KeyAction {
+    None,
+    QueryChanged,
+    Accept,
+    Cancel,
+}
+
 struct Finder {
     query: Query,
+    mode: InputMode,
+    pending_g: bool,
     revision: u64,
     snapshot: Option<Arc<Snapshot>>,
     selection: Selection,
@@ -226,6 +244,7 @@ impl Finder {
         multi: bool,
         pane: Option<Pane>,
         resume: Option<ResumeSelection>,
+        mode: InputMode,
     ) -> Self {
         let mut selection = Selection {
             resume,
@@ -234,6 +253,8 @@ impl Finder {
         selection.refresh(&snapshot.results);
         Self {
             query: Query::new(snapshot.query.clone()),
+            mode,
+            pending_g: false,
             revision: snapshot.revision,
             snapshot: Some(snapshot),
             selection,
@@ -282,6 +303,156 @@ impl Finder {
         if let Some(snapshot) = &self.snapshot {
             self.selection.navigate(&snapshot.results, delta);
         }
+    }
+
+    fn key(&mut self, key: KeyEvent, width: u16) -> KeyAction {
+        use KeyAction::{Accept, Cancel, None, QueryChanged};
+
+        if key.kind == KeyEventKind::Release {
+            return None;
+        }
+        let control = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT);
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+        let normal = self.mode == InputMode::Normal;
+        let pending_g = std::mem::take(&mut self.pending_g);
+        let page = self.page as isize;
+        let half_page = (page / 2).max(1);
+        let changed = match key.code {
+            KeyCode::Esc if key.kind == KeyEventKind::Repeat => return None,
+            KeyCode::Esc if normal => return Cancel,
+            KeyCode::Esc => {
+                self.mode = InputMode::Normal;
+                false
+            }
+            KeyCode::Char('c') if control => return Cancel,
+            KeyCode::Enter => return Accept,
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                if let Some(pane) = &mut self.pane {
+                    pane.scroll_by(-SCROLL_STEP);
+                }
+                false
+            }
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                if let Some(pane) = &mut self.pane {
+                    pane.scroll_by(SCROLL_STEP);
+                }
+                false
+            }
+            KeyCode::Char('o') if control => {
+                if let Some(pane) = &mut self.pane {
+                    pane.toggle(width);
+                }
+                false
+            }
+            KeyCode::Up => {
+                self.navigate(-1);
+                false
+            }
+            KeyCode::Down => {
+                self.navigate(1);
+                false
+            }
+            KeyCode::Char('p') if control => {
+                self.navigate(-1);
+                false
+            }
+            KeyCode::Char('n') if control => {
+                self.navigate(1);
+                false
+            }
+            KeyCode::PageUp => {
+                self.navigate(-page);
+                false
+            }
+            KeyCode::PageDown => {
+                self.navigate(page);
+                false
+            }
+            KeyCode::Tab => {
+                self.toggle_mark(1);
+                false
+            }
+            KeyCode::BackTab => {
+                self.toggle_mark(-1);
+                false
+            }
+            _ if normal => {
+                match key.code {
+                    KeyCode::Char('j') if plain => self.navigate(1),
+                    KeyCode::Char('k') if plain => self.navigate(-1),
+                    KeyCode::Char('g') if plain => {
+                        if key.kind == KeyEventKind::Repeat {
+                            self.pending_g = pending_g;
+                        } else if pending_g {
+                            self.navigate(isize::MIN);
+                        } else {
+                            self.pending_g = true;
+                        }
+                    }
+                    KeyCode::Char('G') if plain => self.navigate(isize::MAX),
+                    KeyCode::Char('f') if control => self.navigate(page),
+                    KeyCode::Char('b') if control => self.navigate(-page),
+                    KeyCode::Char('d') if control => self.navigate(half_page),
+                    KeyCode::Char('u') if control => self.navigate(-half_page),
+                    KeyCode::Char('i' | 'a') if plain => self.mode = InputMode::Insert,
+                    KeyCode::Char('q') if plain => return Cancel,
+                    _ => {}
+                }
+                false
+            }
+            KeyCode::Left => {
+                self.query.left();
+                false
+            }
+            KeyCode::Right => {
+                self.query.right();
+                false
+            }
+            KeyCode::Home => {
+                self.query.cursor = 0;
+                false
+            }
+            KeyCode::End => {
+                self.query.cursor = self.query.text.len();
+                false
+            }
+            KeyCode::Char('a') if control => {
+                self.query.cursor = 0;
+                false
+            }
+            KeyCode::Char('e') if control => {
+                self.query.cursor = self.query.text.len();
+                false
+            }
+            KeyCode::Backspace => self.query.backspace(),
+            KeyCode::Delete => self.query.delete(),
+            KeyCode::Char('u') if control => {
+                let changed = self.query.cursor != 0;
+                self.query.text.drain(..self.query.cursor);
+                self.query.cursor = 0;
+                changed
+            }
+            KeyCode::Char('w') if control => self.query.delete_word(),
+            KeyCode::Char(c) if !control && !c.is_control() => {
+                self.query.insert(c.encode_utf8(&mut [0; 4]));
+                true
+            }
+            _ => false,
+        };
+        if changed { QueryChanged } else { None }
+    }
+
+    fn paste(&mut self, value: &str) -> bool {
+        self.pending_g = false;
+        if self.mode == InputMode::Normal {
+            return false;
+        }
+        let value: String = value.chars().filter(|c| !c.is_control()).collect();
+        self.query.insert(&value);
+        !value.is_empty()
     }
 
     fn toggle_mark(&mut self, delta: isize) {
@@ -343,13 +514,19 @@ impl Finder {
         ])
         .areas(frame.area());
 
-        let query_block = Block::default().borders(Borders::ALL).title(" Query ");
+        let title = match self.mode {
+            InputMode::Insert => " Query [INSERT] ",
+            InputMode::Normal => " Query [NORMAL] ",
+        };
+        let query_block = Block::default().borders(Borders::ALL).title(title);
         let query_inner = query_block.inner(query_area);
         frame.render_widget(query_block, query_area);
         if query_inner.width != 0 && query_inner.height != 0 {
             let (text, column) = self.query.viewport(query_inner.width);
             frame.render_widget(Paragraph::new(display(text)), query_inner);
-            frame.set_cursor_position((query_inner.x + column, query_inner.y));
+            if self.mode == InputMode::Insert {
+                frame.set_cursor_position((query_inner.x + column, query_inner.y));
+            }
         }
 
         let width = frame.area().width;
@@ -440,9 +617,13 @@ impl Finder {
         } else {
             ""
         };
+        let mode_help = match self.mode {
+            InputMode::Insert => "Esc normal",
+            InputMode::Normal => "i/a insert · Esc/q cancel",
+        };
         frame.render_widget(
             Paragraph::new(format!(
-                "{status}{marks} · Enter accept{preview} · Esc cancel"
+                "{status}{marks} · Enter accept{preview} · {mode_help}"
             )),
             status_area,
         );
@@ -493,16 +674,21 @@ fn match_spans<'a>(spans: &mut Vec<Span<'a>>, item: &'a SearchMatch) {
 pub(crate) fn run(
     search: &impl Search,
     mut history: Option<HistoryReceiver>,
-    multi: bool,
-    previewable: bool,
-    preview: Option<bool>,
-    selected: Option<ResumeSelection>,
+    options: Options,
 ) -> Result<Outcome> {
     let _guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stderr()))?;
     let mut snapshots = search.subscribe();
-    let pane = previewable.then(|| Pane::new(Handle::current(), preview));
-    let mut finder = Finder::new(snapshots.borrow_and_update().clone(), multi, pane, selected);
+    let pane = options
+        .previewable
+        .then(|| Pane::new(Handle::current(), options.preview));
+    let mut finder = Finder::new(
+        snapshots.borrow_and_update().clone(),
+        options.multi,
+        pane,
+        options.selected,
+        options.initial_mode,
+    );
     let mut redraw = true;
     loop {
         if let Some(receiver) = history.as_mut() {
@@ -531,72 +717,22 @@ pub(crate) fn run(
         if !event::poll(Duration::from_millis(16)).context("polling terminal input")? {
             continue;
         }
-        let mut changed = false;
-        match event::read().context("reading terminal input")? {
-            Event::Resize(_, _) => {}
-            Event::Paste(value) => {
-                let value: String = value.chars().filter(|c| !c.is_control()).collect();
-                changed = !value.is_empty();
-                finder.query.insert(&value);
-            }
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                let control = key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(KeyModifiers::ALT);
-                match key.code {
-                    KeyCode::Esc => return Ok(finder.outcome(None)),
-                    KeyCode::Char('c') if control => return Ok(finder.outcome(None)),
-                    KeyCode::Enter => {
-                        if let Some(values) = finder.accept() {
-                            return Ok(finder.outcome(Some(values)));
-                        }
+        let changed = match event::read().context("reading terminal input")? {
+            Event::Resize(_, _) => false,
+            Event::Paste(value) => finder.paste(&value),
+            Event::Key(key) if key.kind != KeyEventKind::Release => match finder.key(key, width) {
+                KeyAction::Cancel => return Ok(finder.outcome(None)),
+                KeyAction::Accept => {
+                    if let Some(values) = finder.accept() {
+                        return Ok(finder.outcome(Some(values)));
                     }
-                    KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                        if let Some(pane) = &mut finder.pane {
-                            pane.scroll_by(-SCROLL_STEP);
-                        }
-                    }
-                    KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                        if let Some(pane) = &mut finder.pane {
-                            pane.scroll_by(SCROLL_STEP);
-                        }
-                    }
-                    KeyCode::Char('o') if control => {
-                        let width = terminal.size().context("reading terminal size")?.width;
-                        if let Some(pane) = &mut finder.pane {
-                            pane.toggle(width);
-                        }
-                    }
-                    KeyCode::Up => finder.navigate(-1),
-                    KeyCode::Down => finder.navigate(1),
-                    KeyCode::Char('p') if control => finder.navigate(-1),
-                    KeyCode::Char('n') if control => finder.navigate(1),
-                    KeyCode::PageUp => finder.navigate(-(finder.page as isize)),
-                    KeyCode::PageDown => finder.navigate(finder.page as isize),
-                    KeyCode::Tab => finder.toggle_mark(1),
-                    KeyCode::BackTab => finder.toggle_mark(-1),
-                    KeyCode::Left => finder.query.left(),
-                    KeyCode::Right => finder.query.right(),
-                    KeyCode::Home => finder.query.cursor = 0,
-                    KeyCode::End => finder.query.cursor = finder.query.text.len(),
-                    KeyCode::Char('a') if control => finder.query.cursor = 0,
-                    KeyCode::Char('e') if control => finder.query.cursor = finder.query.text.len(),
-                    KeyCode::Backspace => changed = finder.query.backspace(),
-                    KeyCode::Delete => changed = finder.query.delete(),
-                    KeyCode::Char('u') if control => {
-                        changed = finder.query.cursor != 0;
-                        finder.query.text.drain(..finder.query.cursor);
-                        finder.query.cursor = 0;
-                    }
-                    KeyCode::Char('w') if control => changed = finder.query.delete_word(),
-                    KeyCode::Char(c) if !control && !c.is_control() => {
-                        finder.query.insert(c.encode_utf8(&mut [0; 4]));
-                        changed = true;
-                    }
-                    _ => {}
+                    false
                 }
-            }
+                KeyAction::QueryChanged => true,
+                KeyAction::None => false,
+            },
             _ => continue,
-        }
+        };
         if changed {
             finder.set_query(search);
         }
@@ -682,15 +818,27 @@ mod tests {
                 error: None,
             })
         };
-        let finder = Finder::new(snapshot(true), false, None, saved.clone());
+        let finder = Finder::new(
+            snapshot(true),
+            false,
+            None,
+            saved.clone(),
+            InputMode::Insert,
+        );
         assert_eq!(finder.outcome(None).selected, saved);
 
-        let mut finder = Finder::new(snapshot(true), false, None, saved.clone());
+        let mut finder = Finder::new(
+            snapshot(true),
+            false,
+            None,
+            saved.clone(),
+            InputMode::Insert,
+        );
         let accepted = finder.accept();
         let fallback = resume_selection(&result(1).candidate);
         assert_eq!(finder.outcome(accepted).selected, fallback);
 
-        let finder = Finder::new(snapshot(false), false, None, saved);
+        let finder = Finder::new(snapshot(false), false, None, saved, InputMode::Insert);
         assert_eq!(finder.outcome(None).selected, fallback);
     }
 
@@ -713,6 +861,7 @@ mod tests {
             false,
             None,
             resume_selection(&snapshot.results[0].candidate),
+            InputMode::Insert,
         );
         finder.query.insert("new");
         finder.set_query(&session);
@@ -720,6 +869,94 @@ mod tests {
         let outcome = finder.outcome(None);
         assert_eq!(outcome.query, "new");
         assert!(outcome.selected.is_none());
+    }
+
+    fn modal_finder(mode: InputMode) -> Finder {
+        Finder::new(
+            Arc::new(Snapshot {
+                revision: 0,
+                history_revision: 0,
+                query: "日".into(),
+                discovering: false,
+                matching: false,
+                candidates: 10,
+                matched: 10,
+                results: (1..=10).map(result).collect(),
+                error: None,
+            }),
+            true,
+            None,
+            None,
+            mode,
+        )
+    }
+
+    fn key(finder: &mut Finder, code: KeyCode, modifiers: KeyModifiers) -> KeyAction {
+        finder.key(KeyEvent::new(code, modifiers), 120)
+    }
+
+    #[test]
+    fn modal_keys_navigate_without_changing_the_query() {
+        let mut finder = modal_finder(InputMode::Normal);
+        let plain = KeyModifiers::NONE;
+        finder.page = 4;
+        for (c, index) in [('j', 1), ('k', 0), ('G', 9), ('g', 9), ('g', 0)] {
+            assert_eq!(key(&mut finder, KeyCode::Char(c), plain), KeyAction::None);
+            assert_eq!(finder.selection.index, Some(index));
+        }
+        for (c, index) in [('f', 4), ('d', 6), ('u', 4), ('b', 0)] {
+            key(&mut finder, KeyCode::Char(c), KeyModifiers::CONTROL);
+            assert_eq!(finder.selection.index, Some(index));
+        }
+        for c in ['G', 'g', 'k', 'g'] {
+            key(&mut finder, KeyCode::Char(c), plain);
+        }
+        assert_eq!(finder.selection.index, Some(8));
+        key(&mut finder, KeyCode::Tab, plain);
+        assert_eq!(finder.selection.index, Some(9));
+        assert_eq!(key(&mut finder, KeyCode::Enter, plain), KeyAction::Accept);
+        assert_eq!(finder.accept().unwrap()[0].id, 9);
+        assert!(!finder.paste("ignored"));
+        assert_eq!(finder.query.text, "日");
+    }
+
+    #[test]
+    fn escape_switches_mode_and_insert_restores_query_editing() {
+        let mut finder = modal_finder(InputMode::Insert);
+        let plain = KeyModifiers::NONE;
+        assert_eq!(
+            key(&mut finder, KeyCode::Char('j'), plain),
+            KeyAction::QueryChanged
+        );
+        assert_eq!(key(&mut finder, KeyCode::Esc, plain), KeyAction::None);
+        assert_eq!(finder.mode, InputMode::Normal);
+        assert_eq!(
+            finder.key(
+                KeyEvent::new_with_kind(KeyCode::Esc, plain, KeyEventKind::Repeat),
+                120
+            ),
+            KeyAction::None
+        );
+        assert_eq!(key(&mut finder, KeyCode::Esc, plain), KeyAction::Cancel);
+        assert_eq!(
+            key(&mut finder, KeyCode::Char('q'), plain),
+            KeyAction::Cancel
+        );
+        for c in ['i', 'a'] {
+            key(&mut finder, KeyCode::Char(c), plain);
+            assert_eq!(finder.mode, InputMode::Insert);
+            assert_eq!(
+                key(&mut finder, KeyCode::Char('q'), plain),
+                KeyAction::QueryChanged
+            );
+            assert!(finder.paste("本\n"));
+            key(&mut finder, KeyCode::Esc, plain);
+        }
+        assert_eq!(finder.query.text, "日jq本q本");
+        assert_eq!(
+            key(&mut finder, KeyCode::Char('c'), KeyModifiers::CONTROL),
+            KeyAction::Cancel
+        );
     }
 
     #[test]

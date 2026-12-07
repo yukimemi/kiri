@@ -33,6 +33,25 @@ Use `--read0` and `--print0` for NUL-delimited pipelines. `--filter` is noninter
 
 Search modes: `fuzzy`, `exact`, `migemo`, `regex`, `fuzzy_migemo` (default), `exact_migemo`. Bare terms use the mode, `'foo` is literal substring, `^foo` prefix, `foo$` suffix, `!foo` excludes, spaces combine by AND, and standalone `|` combines by OR. Raw regex mode uses regular expressions instead of this syntax. Migemo enables queries like `giji` for `議事録`.
 
+### Keyboard modes
+
+The terminal finder starts in Insert mode by default. Set `[ui] initial_mode = "normal"` in the configuration to start in Normal mode, or override it for one invocation with `kiri files --initial-mode normal`. This applies to the terminal UI; Neovim uses its own `initial_mode` option.
+
+| Key | Insert mode | Normal mode |
+| --- | --- | --- |
+| `Esc` | Switch to Normal | Cancel |
+| `Ctrl-C` | Cancel | Cancel |
+| `j` / `k` | Type characters | Navigate down / up |
+| `gg` / `G` | Type characters | First / last result |
+| `Ctrl-F` / `Ctrl-B` | — | Page down / up |
+| `Ctrl-D` / `Ctrl-U` | — / Clear query before cursor | Half page down / up |
+| `i` / `a` | Type characters | Switch to Insert |
+| `q` | Type character | Cancel |
+| `Ctrl-N` / `Ctrl-P`, arrows up/down | Navigate | Navigate |
+| `PageDown` / `PageUp` | Page down / up | Page down / up |
+| `Tab` / `Shift-Tab` | Toggle mark (with `--multi`) | Toggle mark (with `--multi`) |
+| `Enter` | Accept selection | Accept selection |
+
 ### Live grep and preview
 
 ```sh
@@ -50,7 +69,7 @@ The `files` and `grep` pickers show a file preview next to the list (hit line ce
 
 ```sh
 kiri files ~/src --query main
-# Close the finder with Escape, Ctrl-C, or Enter.
+# Close the finder with Escape twice, Ctrl-C, or Enter.
 kiri resume
 ```
 
@@ -92,6 +111,9 @@ case_sensitive = "smart"
 [sorter]
 order = "score:desc, frecency:desc, alphabetical:asc"
 empty_query_order = "recency:desc, alphabetical:asc"
+
+[ui]
+initial_mode = "insert"
 
 [history]
 enabled = true
