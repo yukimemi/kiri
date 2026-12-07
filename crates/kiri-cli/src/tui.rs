@@ -2,7 +2,7 @@ mod preview;
 
 use std::{
     borrow::Cow,
-    io::{self, IsTerminal},
+    io::{self, BufWriter, IsTerminal},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -677,7 +677,9 @@ pub(crate) fn run(
     options: Options,
 ) -> Result<Outcome> {
     let _guard = TerminalGuard::enter()?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stderr()))?;
+    // stderr is unbuffered; batch Ratatui's per-cell writes until the frame is flushed.
+    let output = BufWriter::with_capacity(64 * 1024, io::stderr());
+    let mut terminal = Terminal::new(CrosstermBackend::new(output))?;
     let mut snapshots = search.subscribe();
     let pane = options
         .previewable
