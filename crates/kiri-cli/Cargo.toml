@@ -22,8 +22,8 @@ rusqlite.workspace = true
 serde.workspace = true
 teravars.workspace = true
 tokio.workspace = true
-kiri-core = { path = "../kiri-core", version = "0.5.0" }
-kiri-protocol = { path = "../kiri-protocol", version = "0.5.0" }
+kiri-core = { path = "../kiri-core", version = "0.5.1" }
+kiri-protocol = { path = "../kiri-protocol", version = "0.5.1" }
 unicode-width = "0.2.3"
 
 [dev-dependencies]
