@@ -246,6 +246,8 @@ pub struct Options {
 }
 
 /// A preview provider receives the candidate's original value and window options.
+/// Callbacks run on dedicated threads and may outlive the picker if blocked.
+/// They do not prevent Tokio runtime shutdown.
 pub type PreviewProvider =
     Arc<dyn Fn(&[u8], kiri_core::PreviewOptions) -> kiri_core::Preview + Send + Sync>;
 

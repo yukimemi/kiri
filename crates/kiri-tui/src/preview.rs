@@ -145,12 +145,21 @@ impl Pane {
                 self.handle
                     .spawn(async move {
                         let preview = if let Some(provider) = provider {
-                            tokio::task::spawn_blocking(move || provider(&value, options))
-                                .await
-                                .unwrap_or_else(|error| Preview {
+                            let (tx, rx) = tokio::sync::oneshot::channel();
+                            match std::thread::Builder::new()
+                                .name("kiri-preview".into())
+                                .spawn(move || {
+                                    let _ = tx.send(provider(&value, options));
+                                }) {
+                                Ok(_) => rx.await.unwrap_or_else(|error| Preview {
                                     error: Some(error.to_string()),
                                     ..Default::default()
-                                })
+                                }),
+                                Err(error) => Preview {
+                                    error: Some(error.to_string()),
+                                    ..Default::default()
+                                },
+                            }
                         } else {
                             kiri_core::preview(crate::value_path(&value), options).await
                         };
@@ -449,6 +458,34 @@ mod tests {
         let (_, preview) = pane.loaded.as_ref().unwrap();
         assert_eq!(preview.lines, ["[0, 255]"]);
         assert_eq!(preview.focus, Some(2));
+    }
+
+    #[test]
+    fn blocked_custom_preview_does_not_hold_runtime_open() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let blocked = std::sync::Mutex::new(blocked);
+        let (started, reading) = std::sync::mpsc::channel();
+        let (finished, shutdown) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut pane = Pane::new(runtime.handle().clone(), Some(true));
+            pane.provider = Some(Arc::new(move |_, _| {
+                started.send(()).unwrap();
+                let _ = blocked.lock().unwrap().recv();
+                Preview::default()
+            }));
+            let now = Instant::now();
+            pane.want(Some(((1, 1), &candidate(1, "a", None))), now);
+            pane.poll(now + DEBOUNCE);
+            reading.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(pane);
+            drop(runtime);
+            finished.send(()).unwrap();
+        });
+        let result = shutdown.recv_timeout(Duration::from_secs(5));
+        drop(release);
+        worker.join().unwrap();
+        result.expect("runtime must shut down before the preview provider returns");
     }
 
     #[tokio::test]
