@@ -3,7 +3,7 @@
 //! selection and query revision.
 
 use std::{
-    path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -32,20 +32,21 @@ pub(super) type Key = (u64, u64);
 /// What is read: grep hits focus their line, files start at the top.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
-    path: PathBuf,
+    value: Vec<u8>,
     line: Option<u32>,
 }
 
 impl Target {
     fn of(candidate: &Candidate) -> Self {
         Self {
-            path: crate::value_path(&candidate.value),
+            value: candidate.value.clone(),
             line: candidate.location.map(|location| location.line),
         }
     }
 }
 
 pub(super) struct Pane {
+    pub(super) provider: Option<super::PreviewProvider>,
     handle: Handle,
     sender: mpsc::UnboundedSender<(Key, Preview)>,
     receiver: mpsc::UnboundedReceiver<(Key, Preview)>,
@@ -63,6 +64,7 @@ impl Pane {
     pub(super) fn new(handle: Handle, enabled: Option<bool>) -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
         Self {
+            provider: None,
             handle,
             sender,
             receiver,
@@ -137,11 +139,30 @@ impl Pane {
                 after: (self.height * 2).max(30),
                 ..Default::default()
             };
-            let (path, key, sender) = (target.path.clone(), *key, self.sender.clone());
+            let (value, key, sender) = (target.value.clone(), *key, self.sender.clone());
+            let provider = self.provider.as_ref().map(Arc::clone);
             self.inflight = Some(
                 self.handle
                     .spawn(async move {
-                        let preview = kiri_core::preview(path, options).await;
+                        let preview = if let Some(provider) = provider {
+                            let (tx, rx) = tokio::sync::oneshot::channel();
+                            match std::thread::Builder::new()
+                                .name("kiri-preview".into())
+                                .spawn(move || {
+                                    let _ = tx.send(provider(&value, options));
+                                }) {
+                                Ok(_) => rx.await.unwrap_or_else(|error| Preview {
+                                    error: Some(error.to_string()),
+                                    ..Default::default()
+                                }),
+                                Err(error) => Preview {
+                                    error: Some(error.to_string()),
+                                    ..Default::default()
+                                },
+                            }
+                        } else {
+                            kiri_core::preview(crate::value_path(&value), options).await
+                        };
                         let _ = sender.send((key, preview));
                     })
                     .abort_handle(),
@@ -411,6 +432,60 @@ mod tests {
         pane.want(Some(((9, 4), &candidate(9, "b.rs", Some(9)))), now);
         assert_eq!(pane.rows(20, 5).len(), 1);
         assert!(pane.due.is_none());
+    }
+
+    #[tokio::test]
+    async fn custom_preview_uses_original_value_and_focus() {
+        let mut pane = Pane::new(Handle::current(), Some(true));
+        pane.provider = Some(Arc::new(|value, options| Preview {
+            start_line: 1,
+            lines: vec![format!("{value:?}")],
+            focus: options.line,
+            ..Default::default()
+        }));
+        let item = Candidate {
+            value: vec![0, 255],
+            ..candidate(1, "display", Some(2))
+        };
+        let now = Instant::now();
+        pane.want(Some(((1, 1), &item)), now);
+        pane.poll(now + DEBOUNCE);
+        let (key, preview) = tokio::time::timeout(Duration::from_secs(2), pane.receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pane.deliver(key, preview));
+        let (_, preview) = pane.loaded.as_ref().unwrap();
+        assert_eq!(preview.lines, ["[0, 255]"]);
+        assert_eq!(preview.focus, Some(2));
+    }
+
+    #[test]
+    fn blocked_custom_preview_does_not_hold_runtime_open() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let blocked = std::sync::Mutex::new(blocked);
+        let (started, reading) = std::sync::mpsc::channel();
+        let (finished, shutdown) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut pane = Pane::new(runtime.handle().clone(), Some(true));
+            pane.provider = Some(Arc::new(move |_, _| {
+                started.send(()).unwrap();
+                let _ = blocked.lock().unwrap().recv();
+                Preview::default()
+            }));
+            let now = Instant::now();
+            pane.want(Some(((1, 1), &candidate(1, "a", None))), now);
+            pane.poll(now + DEBOUNCE);
+            reading.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(pane);
+            drop(runtime);
+            finished.send(()).unwrap();
+        });
+        let result = shutdown.recv_timeout(Duration::from_secs(5));
+        drop(release);
+        worker.join().unwrap();
+        result.expect("runtime must shut down before the preview provider returns");
     }
 
     #[tokio::test]

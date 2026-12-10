@@ -1546,19 +1546,17 @@ version = "0.5.1"
 dependencies = [
  "anyhow",
  "clap",
- "crossterm",
  "dirs 7.0.0",
  "kaishin",
  "kiri-core",
  "kiri-protocol",
- "ratatui",
+ "kiri-tui",
  "rmp-serde",
  "rusqlite",
  "serde",
  "tempfile",
  "teravars",
  "tokio",
- "unicode-width",
 ]
 
 [[package]]
@@ -1595,6 +1593,22 @@ dependencies = [
  "rmp-serde",
  "serde",
  "tokio",
+]
+
+[[package]]
+name = "kiri-tui"
+version = "0.5.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "crossterm",
+ "kiri-core",
+ "kiri-protocol",
+ "ratatui",
+ "serde",
+ "tempfile",
+ "tokio",
+ "unicode-width",
 ]
 
 [[package]]

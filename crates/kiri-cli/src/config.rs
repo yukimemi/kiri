@@ -2,6 +2,7 @@ use anyhow::{Context, Result, ensure};
 use kiri_core::{
     CaseSensitivity, FilesOptions, GrepOptions, MatcherMode, SessionOptions, SortOrder,
 };
+use kiri_tui::InputMode;
 use serde::Deserialize;
 use std::{
     collections::HashMap,
@@ -38,13 +39,6 @@ struct SorterOptions {
     order: SortOrder,
     empty_query_order: SortOrder,
     history_weight: f64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
-pub enum InputMode {
-    Insert,
-    Normal,
 }
 
 #[derive(Clone, Deserialize)]

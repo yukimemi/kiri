@@ -17,6 +17,39 @@ cargo install --path crates/kiri-cli --locked
 
 The executable is `kiri` (`kiri.exe` on Windows). File search and Migemo require no installed external search commands.
 
+## Embed kiri in Rust
+
+Use `kiri-core` for headless search or `kiri-tui` for the same interactive
+picker as the CLI, without installing or spawning the `kiri` executable.
+With `kiri-tui` and Tokio in your dependencies:
+
+```rust
+use kiri_tui::{Options, select, kiri_core::{CandidateInput, SessionOptions}};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let items = [
+        CandidateInput::new("my-project", b"/repos/my-project".to_vec()),
+        CandidateInput::new("other-project", b"/repos/other-project".to_vec()),
+    ];
+    let outcome = select(items, SessionOptions::default(), Options {
+        prompt: Some("Repository".into()),
+        ..Default::default()
+    }).await?;
+    if let Some(selected) = outcome.accepted {
+        for item in selected {
+            println!("{}", String::from_utf8_lossy(&item.value));
+        }
+    }
+    Ok(())
+}
+```
+
+The picker owns the terminal on stderr until acceptance or cancellation.
+Set `Options::multi`, `initial_mode` or `preview_provider` to customize it.
+For live candidate sources, create a `kiri_core::Session` and feed its
+provider channel while running `kiri_tui::run` on a blocking thread.
+
 ## CLI
 
 ```sh

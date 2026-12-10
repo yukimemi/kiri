@@ -13,10 +13,8 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-crossterm.workspace = true
 dirs.workspace = true
 kaishin = "0.7.5"
-ratatui.workspace = true
 rmp-serde.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -24,7 +22,7 @@ teravars.workspace = true
 tokio.workspace = true
 kiri-core = { path = "../kiri-core", version = "0.5.1" }
 kiri-protocol = { path = "../kiri-protocol", version = "0.5.1" }
-unicode-width = "0.2.3"
+kiri-tui = { path = "../kiri-tui", version = "0.5.1" }
 
 [dev-dependencies]
 tempfile = "3.27.0"

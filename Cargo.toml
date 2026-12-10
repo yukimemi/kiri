@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/kiri-migemo", "crates/kiri-core", "crates/kiri-protocol", "crates/kiri-cli"]
+members = ["crates/kiri-migemo", "crates/kiri-core", "crates/kiri-protocol", "crates/kiri-tui", "crates/kiri-cli"]
 resolver = "3"
 
 [workspace.package]
