@@ -1,11 +1,9 @@
 mod config;
 mod history;
-mod tui;
 mod update;
 mod worker;
 
 use std::{
-    ffi::OsStr,
     io::{self, BufRead, IsTerminal, Write},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -15,11 +13,12 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use kiri_core::{
-    Candidate, CandidateInput, FilesOptions, GrepOptions, GrepSession, HistoryMap, MatcherMode,
-    ProviderEvent, Session, SessionOptions, Snapshot, SortOrder, spawn_files,
+    Candidate, CandidateInput, FilesOptions, GrepOptions, GrepSession, MatcherMode, ProviderEvent,
+    Session, SessionOptions, Snapshot, SortOrder, spawn_files,
 };
 use kiri_protocol::{FileOptions, ResumeState, SearchOptions, Source};
-use tokio::sync::{mpsc, oneshot, watch};
+use kiri_tui::{self as tui, HistoryReceiver, InputMode, Search, value_path};
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Parser)]
 #[command(name = "kiri", version, about = "A progressive fuzzy finder")]
@@ -35,7 +34,7 @@ struct Args {
     query: Option<String>,
     /// Start the interactive finder in Insert or Normal mode.
     #[arg(long, global = true, value_enum)]
-    initial_mode: Option<config::InputMode>,
+    initial_mode: Option<InputMode>,
     /// Matcher: fuzzy, exact, migemo, regex, fuzzy_migemo, exact_migemo.
     #[arg(long, global = true)]
     matcher: Option<MatcherMode>,
@@ -90,43 +89,6 @@ enum Command {
         #[arg(long)]
         stdio: bool,
     },
-}
-
-type HistoryReceiver = oneshot::Receiver<Result<Arc<HistoryMap>>>;
-
-/// A query-driven stream of snapshots: what the finder and `--filter` need from
-/// files/stdin sessions and from live grep alike.
-pub(crate) trait Search {
-    fn subscribe(&self) -> watch::Receiver<Arc<Snapshot>>;
-    fn set_query(&self, query: String) -> u64;
-    /// Sources without history ignore it.
-    fn set_history(&self, _stats: Arc<HistoryMap>) -> u64 {
-        0
-    }
-}
-
-impl Search for Session {
-    fn subscribe(&self) -> watch::Receiver<Arc<Snapshot>> {
-        Session::subscribe(self)
-    }
-
-    fn set_query(&self, query: String) -> u64 {
-        Session::set_query(self, query)
-    }
-
-    fn set_history(&self, stats: Arc<HistoryMap>) -> u64 {
-        Session::set_history(self, stats)
-    }
-}
-
-impl Search for GrepSession {
-    fn subscribe(&self) -> watch::Receiver<Arc<Snapshot>> {
-        GrepSession::subscribe(self)
-    }
-
-    fn set_query(&self, query: String) -> u64 {
-        GrepSession::set_query(self, query)
-    }
 }
 
 #[tokio::main]
@@ -264,6 +226,7 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
         preview,
         selected,
         initial_mode: args.initial_mode.unwrap_or(config.ui.initial_mode),
+        ..Default::default()
     };
     let result = if picker == "grep" {
         let session = GrepSession::start(GrepOptions {
@@ -452,19 +415,6 @@ fn print_candidates<'a>(
             candidates.map(|item| &item.value),
             print0,
         )
-    }
-}
-
-/// The path of a files/grep candidate value (the raw bytes of an OS path).
-pub(crate) fn value_path(value: &[u8]) -> PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        PathBuf::from(OsStr::from_bytes(value))
-    }
-    #[cfg(not(unix))]
-    {
-        PathBuf::from(OsStr::new(&*String::from_utf8_lossy(value)))
     }
 }
 

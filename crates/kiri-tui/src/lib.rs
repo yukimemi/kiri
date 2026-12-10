@@ -1,4 +1,9 @@
 mod preview;
+mod search;
+
+pub use kiri_core;
+pub use kiri_protocol::ResumeSelection;
+pub use search::{HistoryReceiver, Search};
 
 use std::{
     borrow::Cow,
@@ -6,6 +11,8 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+
+use std::{ffi::OsStr, path::PathBuf};
 
 use anyhow::{Context, Result};
 use crossterm::{
@@ -18,7 +25,6 @@ use crossterm::{
     },
 };
 use kiri_core::{Candidate, SearchMatch, Snapshot};
-use kiri_protocol::ResumeSelection;
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
@@ -30,9 +36,28 @@ use ratatui::{
 use tokio::{runtime::Handle, sync::oneshot::error::TryRecvError};
 use unicode_width::UnicodeWidthChar;
 
-use crate::{HistoryReceiver, Search, config::InputMode};
 use preview::{Pane, SCROLL_STEP};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum InputMode {
+    #[default]
+    Insert,
+    Normal,
+}
+
+/// The path of a files/grep candidate value (the raw bytes of an OS path).
+pub fn value_path(value: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(OsStr::from_bytes(value))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(OsStr::new(&*String::from_utf8_lossy(value)))
+    }
+}
 struct TerminalGuard;
 
 impl TerminalGuard {
@@ -199,7 +224,7 @@ fn resume_selection(candidate: &Candidate) -> Option<ResumeSelection> {
     })
 }
 
-pub(crate) struct Outcome {
+pub struct Outcome {
     pub query: String,
     pub selected: Option<ResumeSelection>,
     pub preview: Option<bool>,
@@ -207,12 +232,52 @@ pub(crate) struct Outcome {
     pub savable: bool,
 }
 
-pub(crate) struct Options {
+#[derive(Default)]
+pub struct Options {
     pub multi: bool,
+    /// Label displayed above the query (defaults to "Query").
+    pub prompt: Option<String>,
+    /// Custom preview provider, executed off the UI thread.
+    pub preview_provider: Option<PreviewProvider>,
     pub previewable: bool,
     pub preview: Option<bool>,
     pub selected: Option<ResumeSelection>,
     pub initial_mode: InputMode,
+}
+
+/// A preview provider receives the candidate's original value and window options.
+pub type PreviewProvider =
+    Arc<dyn Fn(&[u8], kiri_core::PreviewOptions) -> kiri_core::Preview + Send + Sync>;
+
+/// Select from arbitrary candidates without starting an external process.
+/// Requires a Tokio runtime and a terminal on stderr. Cancellation returns `None`
+/// in `Outcome::accepted`. Candidates are streamed while the picker is open.
+/// Await this operation until the user exits; dropping the future does not stop
+/// the blocking terminal event loop.
+pub async fn select<I>(
+    items: I,
+    session: kiri_core::SessionOptions,
+    options: Options,
+) -> Result<Outcome>
+where
+    I: IntoIterator<Item = kiri_core::CandidateInput>,
+    I::IntoIter: Send + 'static,
+{
+    let (search, input) = kiri_core::Session::start(session);
+    let items = items.into_iter();
+    tokio::task::spawn_blocking(move || {
+        for item in items {
+            if input
+                .blocking_send(kiri_core::ProviderEvent::Candidate(item))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    tokio::task::spawn_blocking(move || run(&search, None, options))
+        .await
+        .context("terminal picker task failed")?
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -236,6 +301,7 @@ struct Finder {
     page: usize,
     /// Present when candidates can be previewed (files and grep hits).
     pane: Option<Pane>,
+    prompt: Option<String>,
 }
 
 impl Finder {
@@ -263,6 +329,7 @@ impl Finder {
             offset: 0,
             page: 1,
             pane,
+            prompt: None,
         }
     }
 
@@ -514,10 +581,14 @@ impl Finder {
         ])
         .areas(frame.area());
 
-        let title = match self.mode {
-            InputMode::Insert => " Query [INSERT] ",
-            InputMode::Normal => " Query [NORMAL] ",
+        let mode = match self.mode {
+            InputMode::Insert => "INSERT",
+            InputMode::Normal => "NORMAL",
         };
+        let title = format!(
+            " {} [{mode}] ",
+            display(self.prompt.as_deref().unwrap_or("Query"))
+        );
         let query_block = Block::default().borders(Borders::ALL).title(title);
         let query_inner = query_block.inner(query_area);
         frame.render_widget(query_block, query_area);
@@ -671,7 +742,9 @@ fn match_spans<'a>(spans: &mut Vec<Span<'a>>, item: &'a SearchMatch) {
     spans.push(Span::raw(display(&text[offset..])));
 }
 
-pub(crate) fn run(
+/// Run a picker on a terminal using an existing search session.
+/// Call from outside an async worker or on a blocking thread with a Tokio runtime.
+pub fn run(
     search: &impl Search,
     mut history: Option<HistoryReceiver>,
     options: Options,
@@ -681,9 +754,11 @@ pub(crate) fn run(
     let output = BufWriter::with_capacity(64 * 1024, io::stderr());
     let mut terminal = Terminal::new(CrosstermBackend::new(output))?;
     let mut snapshots = search.subscribe();
-    let pane = options
-        .previewable
-        .then(|| Pane::new(Handle::current(), options.preview));
+    let pane = (options.previewable || options.preview_provider.is_some()).then(|| {
+        let mut pane = Pane::new(Handle::current(), options.preview);
+        pane.provider = options.preview_provider;
+        pane
+    });
     let mut finder = Finder::new(
         snapshots.borrow_and_update().clone(),
         options.multi,
@@ -691,6 +766,7 @@ pub(crate) fn run(
         options.selected,
         options.initial_mode,
     );
+    finder.prompt = options.prompt;
     let mut redraw = true;
     loop {
         if let Some(receiver) = history.as_mut() {

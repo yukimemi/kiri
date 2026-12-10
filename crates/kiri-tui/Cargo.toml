@@ -1,0 +1,21 @@
+[package]
+name = "kiri-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Embeddable terminal picker for the kiri fuzzy search engine"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+tokio.workspace = true
+kiri-core = { path = "../kiri-core", version = "0.5.1" }
+kiri-protocol = { path = "../kiri-protocol", version = "0.5.1" }
+unicode-width = "0.2.3"
+
+[dev-dependencies]
+tempfile = "3.27.0"
