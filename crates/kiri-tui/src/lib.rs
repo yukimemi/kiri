@@ -254,6 +254,8 @@ pub type PreviewProvider =
 /// in `Outcome::accepted`. Candidates are streamed while the picker is open.
 /// Await this operation until the user exits; dropping the future does not stop
 /// the blocking terminal event loop.
+/// A blocked candidate iterator may outlive the picker until its next call returns,
+/// but does not prevent Tokio runtime shutdown.
 pub async fn select<I>(
     items: I,
     session: kiri_core::SessionOptions,
@@ -264,20 +266,30 @@ where
     I::IntoIter: Send + 'static,
 {
     let (search, input) = kiri_core::Session::start(session);
-    let items = items.into_iter();
-    tokio::task::spawn_blocking(move || {
-        for item in items {
-            if input
-                .blocking_send(kiri_core::ProviderEvent::Candidate(item))
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
+    spawn_candidates(items.into_iter(), input)?;
     tokio::task::spawn_blocking(move || run(&search, None, options))
         .await
         .context("terminal picker task failed")?
+}
+
+fn spawn_candidates(
+    items: impl Iterator<Item = kiri_core::CandidateInput> + Send + 'static,
+    input: tokio::sync::mpsc::Sender<kiri_core::ProviderEvent>,
+) -> Result<()> {
+    std::thread::Builder::new()
+        .name("kiri-candidates".into())
+        .spawn(move || {
+            for item in items {
+                if input
+                    .blocking_send(kiri_core::ProviderEvent::Candidate(item))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .context("starting candidate reader")?;
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -821,6 +833,36 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_candidate_iterator_does_not_hold_runtime_open() {
+        let (source, items) = std::sync::mpsc::channel::<kiri_core::CandidateInput>();
+        let (started, reading) = std::sync::mpsc::channel();
+        let (finished, shutdown) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let (search, input) = kiri_core::Session::start(Default::default());
+                let mut items = items.into_iter();
+                spawn_candidates(
+                    std::iter::from_fn(move || {
+                        started.send(()).unwrap();
+                        items.next()
+                    }),
+                    input,
+                )
+                .unwrap();
+                reading.recv_timeout(Duration::from_secs(5)).unwrap();
+                drop(search);
+            });
+            drop(runtime);
+            finished.send(()).unwrap();
+        });
+        let result = shutdown.recv_timeout(Duration::from_secs(5));
+        drop(source);
+        worker.join().unwrap();
+        result.expect("runtime must shut down before the candidate source closes");
+    }
 
     fn result(id: u64) -> SearchMatch {
         SearchMatch {
