@@ -1203,11 +1203,11 @@ mod tests {
             candidates: 1,
             matched: 1,
             results: vec![hit],
-            error: None,
+            error: Some("permission denied".into()),
         });
         let mut finder = Finder::new(snapshot, multi, None, None, InputMode::Insert);
         finder.theme = theme;
-        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(40, 8)).unwrap();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(64, 8)).unwrap();
         terminal.draw(|frame| finder.draw(frame)).unwrap();
         terminal.backend().buffer().clone()
     }
@@ -1221,15 +1221,21 @@ mod tests {
     }
 
     #[test]
-    fn default_theme_colors_every_surface_and_plain_theme_does_not() {
+    fn default_theme_colors_accents_without_overriding_status_or_border() {
         use ratatui::style::Color;
         let colored = drawn(Theme::default(), false);
         assert_eq!(cell_of(&colored, "I").fg, Color::Green, "mode tag");
         assert_eq!(cell_of(&colored, "Q").fg, Color::Cyan, "prompt title");
-        assert_eq!(cell_of(&colored, "┌").fg, Color::DarkGray, "border");
+        assert_eq!(cell_of(&colored, "┌").fg, Color::Reset, "border");
         assert_eq!(colored[(1, 4)].fg, Color::Magenta, "cursor");
         assert_eq!(colored[(3, 4)].fg, Color::Yellow, "matched text");
         assert_eq!(colored[(5, 4)].fg, Color::Reset, "unmatched text");
+        let status = "1 / 1 · permission denied · Enter accept · Esc normal";
+        for (x, character) in status.chars().enumerate() {
+            let cell = &colored[(x as u16, 7)];
+            assert_eq!(cell.symbol(), character.encode_utf8(&mut [0; 4]));
+            assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
+        }
 
         let plain = drawn(Theme::plain(), false);
         assert_eq!(cell_of(&plain, "I").fg, Color::Reset);

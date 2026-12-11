@@ -44,7 +44,7 @@ impl Default for Theme {
     fn default() -> Self {
         let bold = |color| Style::default().fg(color).add_modifier(Modifier::BOLD);
         Self {
-            border: Style::default().fg(Color::DarkGray),
+            border: Style::default(),
             title: bold(Color::Cyan),
             mode_insert: bold(Color::Green),
             mode_normal: bold(Color::Yellow),
@@ -54,9 +54,9 @@ impl Default for Theme {
             cursor: bold(Color::Magenta),
             matched: bold(Color::Yellow),
             marked: bold(Color::Green),
-            unmarked: Style::default().fg(Color::DarkGray),
-            status: Style::default().fg(Color::DarkGray),
-            preview_number: Style::default().fg(Color::DarkGray),
+            unmarked: Style::default(),
+            status: Style::default(),
+            preview_number: Style::default(),
             preview_focus: Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
             preview_note: Style::default().add_modifier(Modifier::DIM),
         }
