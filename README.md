@@ -52,6 +52,8 @@ mode tags, selected row, matches, marks, status, preview); the default follows t
 terminal's 16 ANSI colors and `Theme::plain()` is the monochrome look. The default
 selection reverses the terminal's foreground and background. `NO_COLOR`
 suppresses colors without removing text attributes such as reverse video.
+Migrating from 0.6: `Options` gained the `theme` field, so build it with
+`Options { ..., ..Default::default() }` instead of listing every field.
 For live candidate sources, create a `kiri_core::Session` and feed its
 provider channel while running `kiri_tui::run` on a blocking thread.
 
