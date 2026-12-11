@@ -8,14 +8,11 @@ use std::{
 };
 
 use kiri_core::{Candidate, Preview, PreviewOptions};
-use ratatui::{
-    style::{Color, Modifier, Style},
-    text::{Line, Span},
-};
+use ratatui::text::{Line, Span};
 use tokio::{runtime::Handle, sync::mpsc, task::AbortHandle};
 use unicode_width::UnicodeWidthChar;
 
-use super::display;
+use super::{Theme, display};
 
 /// Selection changes settle for this long before a file is read.
 const DEBOUNCE: Duration = Duration::from_millis(40);
@@ -47,6 +44,7 @@ impl Target {
 
 pub(super) struct Pane {
     pub(super) provider: Option<super::PreviewProvider>,
+    pub(super) theme: Theme,
     handle: Handle,
     sender: mpsc::UnboundedSender<(Key, Preview)>,
     receiver: mpsc::UnboundedReceiver<(Key, Preview)>,
@@ -65,6 +63,7 @@ impl Pane {
         let (sender, receiver) = mpsc::unbounded_channel();
         Self {
             provider: None,
+            theme: Theme::default(),
             handle,
             sender,
             receiver,
@@ -198,7 +197,7 @@ impl Pane {
         }
         self.loaded
             .as_ref()
-            .map(|(_, preview)| render(preview, width, height, &mut self.scroll))
+            .map(|(_, preview)| render(preview, width, height, &mut self.scroll, &self.theme))
             .unwrap_or_default()
     }
 }
@@ -221,11 +220,8 @@ fn window(rows: usize, height: usize, focus: Option<usize>, scroll: isize) -> (u
     (top, top as isize - base as isize)
 }
 
-fn note(text: &str) -> Vec<Line<'static>> {
-    vec![Line::styled(
-        text.to_owned(),
-        Style::default().add_modifier(Modifier::DIM),
-    )]
+fn note(text: &str, theme: &Theme) -> Vec<Line<'static>> {
+    vec![Line::styled(text.to_owned(), theme.preview_note)]
 }
 
 /// Tabs become four spaces, control characters glyphs; cut at `width` terminal cells.
@@ -245,12 +241,13 @@ fn render(
     width: usize,
     height: usize,
     scroll: &mut isize,
+    theme: &Theme,
 ) -> Vec<Line<'static>> {
     if let Some(error) = &preview.error {
-        return note(&fit(&format!("[error: {error}]"), width));
+        return note(&fit(&format!("[error: {error}]"), width), theme);
     }
     if preview.binary {
-        return note("[binary file]");
+        return note("[binary file]", theme);
     }
     let lines = preview.lines.len();
     // A dim ellipsis row stands for the content after the window.
@@ -268,18 +265,15 @@ fn render(
     (top..rows.min(top + height))
         .map(|index| {
             let Some(text) = preview.lines.get(index) else {
-                return Line::styled("…", Style::default().add_modifier(Modifier::DIM));
+                return Line::styled("…", theme.preview_note);
             };
             let number = preview.start_line as usize + index;
             let line = Line::from(vec![
-                Span::styled(
-                    format!("{number:>digits$} "),
-                    Style::default().fg(Color::DarkGray),
-                ),
+                Span::styled(format!("{number:>digits$} "), theme.preview_number),
                 Span::raw(fit(text, content)),
             ]);
             if focus == Some(index) {
-                line.style(Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD))
+                line.style(theme.preview_focus)
             } else {
                 line
             }
@@ -291,6 +285,7 @@ fn render(
 mod tests {
     use super::*;
     use kiri_core::Location;
+    use ratatui::style::Modifier;
 
     fn candidate(id: u64, path: &str, line: Option<u32>) -> Candidate {
         Candidate {
@@ -348,7 +343,13 @@ mod tests {
         assert_eq!(window(41, 10, Some(20), -1000), (0, -15));
         assert_eq!(window(5, 10, None, 3), (0, 0));
         let mut scroll = 1000;
-        let rendered = render(&excerpt(1, 41, Some(21), false), 30, 10, &mut scroll);
+        let rendered = render(
+            &excerpt(1, 41, Some(21), false),
+            30,
+            10,
+            &mut scroll,
+            &Theme::default(),
+        );
         assert_eq!(scroll, 16);
         assert_eq!(text(rendered.last().unwrap()), "41 line 41");
     }
@@ -358,7 +359,7 @@ mod tests {
         let mut preview = excerpt(8, 3, Some(9), true);
         preview.lines[0] = "\ta\u{1}".into();
         preview.lines[1] = "日本語日本語".into();
-        let rows = render(&preview, 11, 10, &mut 0);
+        let rows = render(&preview, 11, 10, &mut 0, &Theme::default());
         assert_eq!(rows.len(), 4);
         assert_eq!(text(&rows[0]), " 8     a\u{fffd}");
         // 3 gutter + 8 content cells: four full-width characters fit.
@@ -379,13 +380,16 @@ mod tests {
             binary: true,
             ..Default::default()
         };
-        assert_eq!(text(&render(&binary, 40, 5, &mut 0)[0]), "[binary file]");
+        assert_eq!(
+            text(&render(&binary, 40, 5, &mut 0, &Theme::default())[0]),
+            "[binary file]"
+        );
         let error = Preview {
             error: Some("no such file".into()),
             ..Default::default()
         };
         assert_eq!(
-            text(&render(&error, 40, 5, &mut 0)[0]),
+            text(&render(&error, 40, 5, &mut 0, &Theme::default())[0]),
             "[error: no such file]"
         );
     }

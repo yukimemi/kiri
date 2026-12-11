@@ -46,7 +46,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 The picker owns the terminal on stderr until acceptance or cancellation.
-Set `Options::multi`, `initial_mode` or `preview_provider` to customize it.
+Set `Options::multi`, `initial_mode`, `preview_provider` or `theme` to customize it.
+`Options::theme` takes a `kiri_tui::Theme` of ratatui `Style`s (borders, titles,
+mode tags, selected row, matches, marks, status, preview); the default follows the
+terminal's 16 ANSI colors and `Theme::plain()` is the monochrome look. Colors are
+suppressed when the `NO_COLOR` environment variable is set.
 For live candidate sources, create a `kiri_core::Session` and feed its
 provider channel while running `kiri_tui::run` on a blocking thread.
 
