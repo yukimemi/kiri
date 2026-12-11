@@ -50,9 +50,7 @@ impl Default for Theme {
             mode_normal: bold(Color::Yellow),
             query: Style::default(),
             item: Style::default(),
-            selected: Style::default()
-                .bg(Color::Indexed(238))
-                .add_modifier(Modifier::BOLD),
+            selected: Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
             cursor: bold(Color::Magenta),
             matched: bold(Color::Yellow),
             marked: bold(Color::Green),
@@ -66,6 +64,30 @@ impl Default for Theme {
 }
 
 impl Theme {
+    pub(super) fn clear_colors(&mut self) {
+        for style in [
+            &mut self.border,
+            &mut self.title,
+            &mut self.mode_insert,
+            &mut self.mode_normal,
+            &mut self.query,
+            &mut self.item,
+            &mut self.selected,
+            &mut self.cursor,
+            &mut self.matched,
+            &mut self.marked,
+            &mut self.unmarked,
+            &mut self.status,
+            &mut self.preview_number,
+            &mut self.preview_focus,
+            &mut self.preview_note,
+        ] {
+            style.fg = None;
+            style.bg = None;
+            style.underline_color = None;
+        }
+    }
+
     /// No colors besides the yellow match highlight and reverse-video
     /// selection, as in kiri-tui 0.6.
     pub fn plain() -> Self {

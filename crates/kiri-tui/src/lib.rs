@@ -22,6 +22,7 @@ use crossterm::{
     cursor::{Hide, Show},
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
+    style::Colored,
     terminal::{
         Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
         enable_raw_mode,
@@ -788,8 +789,13 @@ fn match_spans<'a>(spans: &mut Vec<Span<'a>>, item: &'a SearchMatch, matched: St
 pub fn run(
     search: &impl Search,
     mut history: Option<HistoryReceiver>,
-    options: Options,
+    mut options: Options,
 ) -> Result<Outcome> {
+    // Under NO_COLOR, Crossterm's empty color parameters reset attributes
+    // mid-frame. Omit color changes before they reach the backend instead.
+    if Colored::ansi_color_disabled_memoized() {
+        options.theme.clear_colors();
+    }
     let _guard = TerminalGuard::enter()?;
     // stderr is unbuffered; batch Ratatui's per-cell writes until the frame is flushed.
     let output = BufWriter::with_capacity(64 * 1024, io::stderr());
@@ -908,6 +914,62 @@ mod tests {
             score: 0,
             kind: kiri_core::MatchKind::All,
             ranges: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn selection_follows_the_terminal_palette_with_or_without_color() {
+        use ratatui::{
+            backend::TestBackend,
+            style::{Color, Modifier},
+        };
+
+        for no_color in [false, true] {
+            let mut finder = Finder::new(
+                Arc::new(Snapshot {
+                    revision: 0,
+                    history_revision: 0,
+                    query: String::new(),
+                    discovering: false,
+                    matching: false,
+                    candidates: 2,
+                    matched: 2,
+                    results: vec![result(1), result(2)],
+                    error: None,
+                }),
+                false,
+                None,
+                None,
+                InputMode::Insert,
+            );
+            if no_color {
+                finder.theme.clear_colors();
+            }
+            let mut terminal = Terminal::new(TestBackend::new(20, 8)).unwrap();
+            for selected_y in [4, 5] {
+                terminal.draw(|frame| finder.draw(frame)).unwrap();
+                let buffer = terminal.backend().buffer();
+                for (y, text) in [(4, "1"), (5, "2")] {
+                    let body = &buffer[(3, y)];
+                    assert_eq!(body.symbol(), text);
+                    assert_eq!((body.fg, body.bg), (Color::Reset, Color::Reset));
+                    for x in 1..19 {
+                        assert_eq!(
+                            buffer[(x, y)].modifier.contains(Modifier::REVERSED),
+                            y == selected_y
+                        );
+                    }
+                }
+                if no_color {
+                    assert!(buffer.content().iter().all(|cell| {
+                        (cell.fg, cell.bg, cell.underline_color)
+                            == (Color::Reset, Color::Reset, Color::Reset)
+                    }));
+                } else {
+                    assert_eq!(buffer[(1, selected_y)].fg, Color::Magenta);
+                }
+                key(&mut finder, KeyCode::Down, KeyModifiers::NONE);
+            }
         }
     }
 
@@ -1166,7 +1228,6 @@ mod tests {
         assert_eq!(cell_of(&colored, "Q").fg, Color::Cyan, "prompt title");
         assert_eq!(cell_of(&colored, "┌").fg, Color::DarkGray, "border");
         assert_eq!(colored[(1, 4)].fg, Color::Magenta, "cursor");
-        assert_eq!(colored[(5, 4)].bg, Color::Indexed(238), "selected row");
         assert_eq!(colored[(3, 4)].fg, Color::Yellow, "matched text");
         assert_eq!(colored[(5, 4)].fg, Color::Reset, "unmatched text");
 

@@ -49,8 +49,9 @@ The picker owns the terminal on stderr until acceptance or cancellation.
 Set `Options::multi`, `initial_mode`, `preview_provider` or `theme` to customize it.
 `Options::theme` takes a `kiri_tui::Theme` of ratatui `Style`s (borders, titles,
 mode tags, selected row, matches, marks, status, preview); the default follows the
-terminal's 16 ANSI colors and `Theme::plain()` is the monochrome look. Colors are
-suppressed when the `NO_COLOR` environment variable is set.
+terminal's 16 ANSI colors and `Theme::plain()` is the monochrome look. The default
+selection reverses the terminal's foreground and background. `NO_COLOR`
+suppresses colors without removing text attributes such as reverse video.
 For live candidate sources, create a `kiri_core::Session` and feed its
 provider channel while running `kiri_tui::run` on a blocking thread.
 
