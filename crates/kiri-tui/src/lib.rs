@@ -1,9 +1,11 @@
+mod preset;
 mod preview;
 mod search;
 mod theme;
 
 pub use kiri_core;
 pub use kiri_protocol::ResumeSelection;
+pub use preset::{HexColor, ThemeConfig, ThemePreset};
 pub use ratatui;
 pub use search::{HistoryReceiver, Search};
 pub use theme::Theme;
