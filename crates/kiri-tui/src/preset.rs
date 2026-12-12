@@ -8,7 +8,10 @@ use anyhow::{Result, bail};
 use ratatui::style::{Color, Modifier, Style};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-use crate::Theme;
+use crate::{
+    Theme,
+    theme::{contrasting_text, relative_luminance},
+};
 
 /// A built-in color scheme. `ansi` (the default) and `plain` carry no palette:
 /// they follow the terminal's own colors. The others are truecolor palettes.
@@ -37,25 +40,6 @@ pub struct HexColor(pub u8, pub u8, pub u8);
 impl HexColor {
     fn color(self) -> Color {
         Color::Rgb(self.0, self.1, self.2)
-    }
-
-    fn contrasting_text(self) -> Color {
-        let linear = |channel: u8| {
-            let srgb = f64::from(channel) / 255.0;
-            if srgb <= 0.04045 {
-                srgb / 12.92
-            } else {
-                ((srgb + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        let luminance = 0.2126 * linear(self.0) + 0.7152 * linear(self.1) + 0.0722 * linear(self.2);
-        let offset = luminance + 0.05;
-        // Use the higher WCAG contrast ratio of pure black and white.
-        if offset / 0.05 >= 1.05 / offset {
-            Color::Rgb(0, 0, 0)
-        } else {
-            Color::Rgb(255, 255, 255)
-        }
     }
 }
 
@@ -278,8 +262,9 @@ impl Palette {
     fn theme(&self) -> Theme {
         let fg = |color: HexColor| Style::default().fg(color.color());
         let bold = |color: HexColor| fg(color).add_modifier(Modifier::BOLD);
+        let HexColor(r, g, b) = self.surface;
         let selected = Style::default()
-            .fg(self.surface.contrasting_text())
+            .fg(contrasting_text(relative_luminance(r, g, b)))
             .bg(self.surface.color())
             .add_modifier(Modifier::BOLD);
         Theme {

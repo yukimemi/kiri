@@ -66,9 +66,10 @@ yellow = "#ffcc00"     # optional overrides: surface overlay muted blue purple g
 
 `ansi` (the default) follows the terminal's palette. Truecolor presets use a
 contrasting foreground for ordinary text on the selected row and focused preview
-line. Other ordinary text keeps the terminal's foreground. Color overrides
-require a truecolor preset, not `ansi` or `plain`. Unknown presets, malformed
-colors and misspelled keys are errors.
+line. If a match color has low contrast on the selected row, the match uses a
+contrasting foreground and an underline instead. Other ordinary text keeps the
+terminal's foreground. Color overrides require a truecolor preset, not `ansi`
+or `plain`. Unknown presets, malformed colors and misspelled keys are errors.
 `kiri` itself reads this as `[ui.theme]`.
 Migrating from 0.6: `Options` gained the `theme` field, so build it with
 `Options { ..., ..Default::default() }` instead of listing every field.

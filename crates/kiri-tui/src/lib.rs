@@ -656,13 +656,16 @@ impl Finder {
         frame.render_widget(result_block, list_area);
         self.page = usize::from(inner.height).max(1);
         if let Some(snapshot) = &self.snapshot {
-            if let Some(index) = self.selection.index {
+            let selected_match = if let Some(index) = self.selection.index {
                 if index < self.offset {
                     self.offset = index;
                 } else if index - self.offset >= self.page {
                     self.offset = index + 1 - self.page;
                 }
-            }
+                theme.selected_match()
+            } else {
+                theme.matched
+            };
             self.offset = self
                 .offset
                 .min(snapshot.results.len().saturating_sub(self.page));
@@ -687,7 +690,12 @@ impl Finder {
                             Span::styled("[ ] ", theme.unmarked)
                         });
                     }
-                    match_spans(&mut spans, item, theme.matched);
+                    let matched = if selected {
+                        selected_match
+                    } else {
+                        theme.matched
+                    };
+                    match_spans(&mut spans, item, matched);
                     let style = if selected { theme.selected } else { theme.item };
                     ListItem::new(Line::from(spans)).style(style)
                 });
@@ -1189,17 +1197,17 @@ mod tests {
         assert_eq!(query.text, "é");
     }
 
-    fn drawn(theme: Theme, multi: bool) -> ratatui::buffer::Buffer {
+    fn drawn(theme: Theme, query: &str) -> ratatui::buffer::Buffer {
         let mut hit = result(1);
         hit.candidate = Arc::new(Candidate {
             text: "alpha".into(),
             ..Arc::try_unwrap(hit.candidate).unwrap()
         });
-        hit.ranges = vec![(0, 2)];
+        hit.ranges = vec![(0, query.len())];
         let snapshot = Arc::new(Snapshot {
             revision: 0,
             history_revision: 0,
-            query: "al".into(),
+            query: query.into(),
             discovering: false,
             matching: false,
             candidates: 1,
@@ -1207,7 +1215,7 @@ mod tests {
             results: vec![hit],
             error: Some("permission denied".into()),
         });
-        let mut finder = Finder::new(snapshot, multi, None, None, InputMode::Insert);
+        let mut finder = Finder::new(snapshot, false, None, None, InputMode::Insert);
         finder.theme = theme;
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(64, 8)).unwrap();
         terminal.draw(|frame| finder.draw(frame)).unwrap();
@@ -1258,7 +1266,7 @@ mod tests {
             }
             .theme()
             .unwrap();
-            let buffer = drawn(theme, false);
+            let buffer = drawn(theme, "al");
             let selected = &buffer[(5, 4)];
             assert_eq!(selected.symbol(), "p");
             assert_eq!((selected.fg, selected.bg), (foreground, background));
@@ -1266,9 +1274,53 @@ mod tests {
     }
 
     #[test]
+    fn palette_full_match_remains_visible_on_selection() {
+        use ratatui::style::{Color, Modifier};
+
+        for (preset, surface, foreground, background, underlined) in [
+            (
+                ThemePreset::CatppuccinLatte,
+                None,
+                Color::Rgb(0, 0, 0),
+                Color::Rgb(0xcc, 0xd0, 0xda),
+                true,
+            ),
+            (
+                ThemePreset::CatppuccinLatte,
+                Some(HexColor(0xdf, 0x8e, 0x1d)),
+                Color::Rgb(0, 0, 0),
+                Color::Rgb(0xdf, 0x8e, 0x1d),
+                true,
+            ),
+            (
+                ThemePreset::CatppuccinMocha,
+                None,
+                Color::Rgb(0xf9, 0xe2, 0xaf),
+                Color::Rgb(0x31, 0x32, 0x44),
+                false,
+            ),
+        ] {
+            let theme = ThemeConfig {
+                preset: Some(preset),
+                surface,
+                ..ThemeConfig::default()
+            }
+            .theme()
+            .unwrap();
+            let buffer = drawn(theme, "alpha");
+            for (x, symbol) in ["a", "l", "p", "h", "a"].into_iter().enumerate() {
+                let cell = &buffer[(3 + x as u16, 4)];
+                assert_eq!(cell.symbol(), symbol);
+                assert_eq!((cell.fg, cell.bg), (foreground, background), "{preset:?}");
+                assert_eq!(cell.modifier.contains(Modifier::UNDERLINED), underlined);
+            }
+        }
+    }
+
+    #[test]
     fn default_theme_colors_accents_without_overriding_status_or_border() {
         use ratatui::style::Color;
-        let colored = drawn(Theme::default(), false);
+        let colored = drawn(Theme::default(), "al");
         assert_eq!(cell_of(&colored, "I").fg, Color::Green, "mode tag");
         assert_eq!(cell_of(&colored, "Q").fg, Color::Cyan, "prompt title");
         assert_eq!(cell_of(&colored, "┌").fg, Color::Reset, "border");
@@ -1282,7 +1334,7 @@ mod tests {
             assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
         }
 
-        let plain = drawn(Theme::plain(), false);
+        let plain = drawn(Theme::plain(), "al");
         assert_eq!(cell_of(&plain, "I").fg, Color::Reset);
         assert_eq!(cell_of(&plain, "┌").fg, Color::Reset);
         assert_eq!(plain[(3, 4)].fg, Color::Yellow, "match highlight is kept");
