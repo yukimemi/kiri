@@ -38,6 +38,25 @@ impl HexColor {
     fn color(self) -> Color {
         Color::Rgb(self.0, self.1, self.2)
     }
+
+    fn contrasting_text(self) -> Color {
+        let linear = |channel: u8| {
+            let srgb = f64::from(channel) / 255.0;
+            if srgb <= 0.04045 {
+                srgb / 12.92
+            } else {
+                ((srgb + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let luminance = 0.2126 * linear(self.0) + 0.7152 * linear(self.1) + 0.0722 * linear(self.2);
+        let offset = luminance + 0.05;
+        // Use the higher WCAG contrast ratio of pure black and white.
+        if offset / 0.05 >= 1.05 / offset {
+            Color::Rgb(0, 0, 0)
+        } else {
+            Color::Rgb(255, 255, 255)
+        }
+    }
 }
 
 impl fmt::Display for HexColor {
@@ -88,7 +107,7 @@ pub struct ThemeConfig {
     /// `None` means "the application's default preset".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset: Option<ThemePreset>,
-    /// Background of the selected row.
+    /// Background of the selected row and focused preview line.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surface: Option<HexColor>,
     /// Borders.
@@ -254,12 +273,13 @@ impl Palette {
         })
     }
 
-    /// Accents are colored; row and query text keep the terminal's own
-    /// foreground so the picker stays legible whatever the terminal background.
+    /// Text on the palette surface needs its own foreground; ordinary rows
+    /// and query text still follow the terminal's colors.
     fn theme(&self) -> Theme {
         let fg = |color: HexColor| Style::default().fg(color.color());
         let bold = |color: HexColor| fg(color).add_modifier(Modifier::BOLD);
         let selected = Style::default()
+            .fg(self.surface.contrasting_text())
             .bg(self.surface.color())
             .add_modifier(Modifier::BOLD);
         Theme {

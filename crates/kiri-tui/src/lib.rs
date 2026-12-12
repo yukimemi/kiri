@@ -1223,6 +1223,49 @@ mod tests {
     }
 
     #[test]
+    fn palette_selection_contrasts_with_its_effective_surface() {
+        use ratatui::style::Color;
+        for (preset, surface, foreground, background) in [
+            (
+                ThemePreset::CatppuccinLatte,
+                None,
+                Color::Rgb(0, 0, 0),
+                Color::Rgb(0xcc, 0xd0, 0xda),
+            ),
+            (
+                ThemePreset::CatppuccinMocha,
+                None,
+                Color::Rgb(255, 255, 255),
+                Color::Rgb(0x31, 0x32, 0x44),
+            ),
+            (
+                ThemePreset::CatppuccinLatte,
+                Some(HexColor(0, 0, 255)),
+                Color::Rgb(255, 255, 255),
+                Color::Rgb(0, 0, 255),
+            ),
+            (
+                ThemePreset::CatppuccinMocha,
+                Some(HexColor(0, 255, 0)),
+                Color::Rgb(0, 0, 0),
+                Color::Rgb(0, 255, 0),
+            ),
+        ] {
+            let theme = ThemeConfig {
+                preset: Some(preset),
+                surface,
+                ..ThemeConfig::default()
+            }
+            .theme()
+            .unwrap();
+            let buffer = drawn(theme, false);
+            let selected = &buffer[(5, 4)];
+            assert_eq!(selected.symbol(), "p");
+            assert_eq!((selected.fg, selected.bg), (foreground, background));
+        }
+    }
+
+    #[test]
     fn default_theme_colors_accents_without_overriding_status_or_border() {
         use ratatui::style::Color;
         let colored = drawn(Theme::default(), false);
