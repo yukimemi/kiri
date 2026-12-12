@@ -1,9 +1,12 @@
 mod preview;
 mod search;
+mod theme;
 
 pub use kiri_core;
 pub use kiri_protocol::ResumeSelection;
+pub use ratatui;
 pub use search::{HistoryReceiver, Search};
+pub use theme::Theme;
 
 use std::{
     borrow::Cow,
@@ -19,6 +22,7 @@ use crossterm::{
     cursor::{Hide, Show},
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
+    style::Colored,
     terminal::{
         Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
         enable_raw_mode,
@@ -29,7 +33,7 @@ use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
     layout::{Constraint, Layout},
-    style::{Color, Modifier, Style},
+    style::Style,
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, Paragraph},
 };
@@ -243,6 +247,8 @@ pub struct Options {
     pub preview: Option<bool>,
     pub selected: Option<ResumeSelection>,
     pub initial_mode: InputMode,
+    /// Colors; defaults to [`Theme::default`].
+    pub theme: Theme,
 }
 
 /// A preview provider receives the candidate's original value and window options.
@@ -316,6 +322,7 @@ struct Finder {
     /// Present when candidates can be previewed (files and grep hits).
     pane: Option<Pane>,
     prompt: Option<String>,
+    theme: Theme,
 }
 
 impl Finder {
@@ -344,6 +351,7 @@ impl Finder {
             page: 1,
             pane,
             prompt: None,
+            theme: Theme::default(),
         }
     }
 
@@ -599,16 +607,30 @@ impl Finder {
             InputMode::Insert => "INSERT",
             InputMode::Normal => "NORMAL",
         };
-        let title = format!(
-            " {} [{mode}] ",
-            display(self.prompt.as_deref().unwrap_or("Query"))
-        );
-        let query_block = Block::default().borders(Borders::ALL).title(title);
+        let theme = &self.theme;
+        let mode_style = match self.mode {
+            InputMode::Insert => theme.mode_insert,
+            InputMode::Normal => theme.mode_normal,
+        };
+        let title = Line::from(vec![
+            Span::styled(
+                format!(" {} ", display(self.prompt.as_deref().unwrap_or("Query"))),
+                theme.title,
+            ),
+            Span::styled(format!("[{mode}] "), mode_style),
+        ]);
+        let query_block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(theme.border)
+            .title(title);
         let query_inner = query_block.inner(query_area);
         frame.render_widget(query_block, query_area);
         if query_inner.width != 0 && query_inner.height != 0 {
             let (text, column) = self.query.viewport(query_inner.width);
-            frame.render_widget(Paragraph::new(display(text)), query_inner);
+            frame.render_widget(
+                Paragraph::new(display(text)).style(theme.query),
+                query_inner,
+            );
             if self.mode == InputMode::Insert {
                 frame.set_cursor_position((query_inner.x + column, query_inner.y));
             }
@@ -624,7 +646,10 @@ impl Finder {
         } else {
             (result_area, None)
         };
-        let result_block = Block::default().borders(Borders::ALL).title(" Results ");
+        let result_block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(theme.border)
+            .title(Span::styled(" Results ", theme.title));
         let inner = result_block.inner(list_area);
         frame.render_widget(result_block, list_area);
         self.page = usize::from(inner.height).max(1);
@@ -648,22 +673,29 @@ impl Finder {
                 .map(|(index, item)| {
                     let selected = self.selection.index == Some(index);
                     let marked = self.marked.iter().any(|c| c.id == item.candidate.id);
-                    let mut spans = vec![Span::raw(if selected { "> " } else { "  " })];
-                    if self.multi {
-                        spans.push(Span::raw(if marked { "[x] " } else { "[ ] " }));
-                    }
-                    match_spans(&mut spans, item);
-                    let style = if selected {
-                        Style::default().add_modifier(Modifier::REVERSED)
+                    let mut spans = vec![if selected {
+                        Span::styled("> ", theme.cursor)
                     } else {
-                        Style::default()
-                    };
+                        Span::raw("  ")
+                    }];
+                    if self.multi {
+                        spans.push(if marked {
+                            Span::styled("[x] ", theme.marked)
+                        } else {
+                            Span::styled("[ ] ", theme.unmarked)
+                        });
+                    }
+                    match_spans(&mut spans, item, theme.matched);
+                    let style = if selected { theme.selected } else { theme.item };
                     ListItem::new(Line::from(spans)).style(style)
                 });
             frame.render_widget(List::new(items), inner);
         }
         if let (Some(pane), Some(area)) = (self.pane.as_mut(), preview_area) {
-            let block = Block::default().borders(Borders::ALL).title(" Preview ");
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(theme.border)
+                .title(Span::styled(" Preview ", theme.title));
             let inner = block.inner(area);
             frame.render_widget(block, area);
             if inner.width != 0 && inner.height != 0 {
@@ -709,7 +741,8 @@ impl Finder {
         frame.render_widget(
             Paragraph::new(format!(
                 "{status}{marks} · Enter accept{preview} · {mode_help}"
-            )),
+            ))
+            .style(theme.status),
             status_area,
         );
     }
@@ -733,7 +766,7 @@ fn display(text: &str) -> Cow<'_, str> {
     )
 }
 
-fn match_spans<'a>(spans: &mut Vec<Span<'a>>, item: &'a SearchMatch) {
+fn match_spans<'a>(spans: &mut Vec<Span<'a>>, item: &'a SearchMatch, matched: Style) {
     let text = &item.candidate.text;
     let mut offset = 0;
     for &(start, end) in &item.ranges {
@@ -745,12 +778,7 @@ fn match_spans<'a>(spans: &mut Vec<Span<'a>>, item: &'a SearchMatch) {
             continue;
         }
         spans.push(Span::raw(display(&text[offset..start])));
-        spans.push(Span::styled(
-            display(&text[start..end]),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ));
+        spans.push(Span::styled(display(&text[start..end]), matched));
         offset = end;
     }
     spans.push(Span::raw(display(&text[offset..])));
@@ -761,8 +789,13 @@ fn match_spans<'a>(spans: &mut Vec<Span<'a>>, item: &'a SearchMatch) {
 pub fn run(
     search: &impl Search,
     mut history: Option<HistoryReceiver>,
-    options: Options,
+    mut options: Options,
 ) -> Result<Outcome> {
+    // Under NO_COLOR, Crossterm's empty color parameters reset attributes
+    // mid-frame. Omit color changes before they reach the backend instead.
+    if Colored::ansi_color_disabled_memoized() {
+        options.theme.clear_colors();
+    }
     let _guard = TerminalGuard::enter()?;
     // stderr is unbuffered; batch Ratatui's per-cell writes until the frame is flushed.
     let output = BufWriter::with_capacity(64 * 1024, io::stderr());
@@ -771,6 +804,7 @@ pub fn run(
     let pane = (options.previewable || options.preview_provider.is_some()).then(|| {
         let mut pane = Pane::new(Handle::current(), options.preview);
         pane.provider = options.preview_provider;
+        pane.theme = options.theme.clone();
         pane
     });
     let mut finder = Finder::new(
@@ -781,6 +815,7 @@ pub fn run(
         options.initial_mode,
     );
     finder.prompt = options.prompt;
+    finder.theme = options.theme;
     let mut redraw = true;
     loop {
         if let Some(receiver) = history.as_mut() {
@@ -879,6 +914,62 @@ mod tests {
             score: 0,
             kind: kiri_core::MatchKind::All,
             ranges: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn selection_follows_the_terminal_palette_with_or_without_color() {
+        use ratatui::{
+            backend::TestBackend,
+            style::{Color, Modifier},
+        };
+
+        for no_color in [false, true] {
+            let mut finder = Finder::new(
+                Arc::new(Snapshot {
+                    revision: 0,
+                    history_revision: 0,
+                    query: String::new(),
+                    discovering: false,
+                    matching: false,
+                    candidates: 2,
+                    matched: 2,
+                    results: vec![result(1), result(2)],
+                    error: None,
+                }),
+                false,
+                None,
+                None,
+                InputMode::Insert,
+            );
+            if no_color {
+                finder.theme.clear_colors();
+            }
+            let mut terminal = Terminal::new(TestBackend::new(20, 8)).unwrap();
+            for selected_y in [4, 5] {
+                terminal.draw(|frame| finder.draw(frame)).unwrap();
+                let buffer = terminal.backend().buffer();
+                for (y, text) in [(4, "1"), (5, "2")] {
+                    let body = &buffer[(3, y)];
+                    assert_eq!(body.symbol(), text);
+                    assert_eq!((body.fg, body.bg), (Color::Reset, Color::Reset));
+                    for x in 1..19 {
+                        assert_eq!(
+                            buffer[(x, y)].modifier.contains(Modifier::REVERSED),
+                            y == selected_y
+                        );
+                    }
+                }
+                if no_color {
+                    assert!(buffer.content().iter().all(|cell| {
+                        (cell.fg, cell.bg, cell.underline_color)
+                            == (Color::Reset, Color::Reset, Color::Reset)
+                    }));
+                } else {
+                    assert_eq!(buffer[(1, selected_y)].fg, Color::Magenta);
+                }
+                key(&mut finder, KeyCode::Down, KeyModifiers::NONE);
+            }
         }
     }
 
@@ -1094,5 +1185,61 @@ mod tests {
         query.left();
         assert!(query.backspace());
         assert_eq!(query.text, "é");
+    }
+
+    fn drawn(theme: Theme, multi: bool) -> ratatui::buffer::Buffer {
+        let mut hit = result(1);
+        hit.candidate = Arc::new(Candidate {
+            text: "alpha".into(),
+            ..Arc::try_unwrap(hit.candidate).unwrap()
+        });
+        hit.ranges = vec![(0, 2)];
+        let snapshot = Arc::new(Snapshot {
+            revision: 0,
+            history_revision: 0,
+            query: "al".into(),
+            discovering: false,
+            matching: false,
+            candidates: 1,
+            matched: 1,
+            results: vec![hit],
+            error: Some("permission denied".into()),
+        });
+        let mut finder = Finder::new(snapshot, multi, None, None, InputMode::Insert);
+        finder.theme = theme;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(64, 8)).unwrap();
+        terminal.draw(|frame| finder.draw(frame)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn cell_of<'a>(buffer: &'a ratatui::buffer::Buffer, symbol: &str) -> &'a ratatui::buffer::Cell {
+        buffer
+            .content()
+            .iter()
+            .find(|cell| cell.symbol() == symbol)
+            .unwrap_or_else(|| panic!("{symbol:?} not drawn"))
+    }
+
+    #[test]
+    fn default_theme_colors_accents_without_overriding_status_or_border() {
+        use ratatui::style::Color;
+        let colored = drawn(Theme::default(), false);
+        assert_eq!(cell_of(&colored, "I").fg, Color::Green, "mode tag");
+        assert_eq!(cell_of(&colored, "Q").fg, Color::Cyan, "prompt title");
+        assert_eq!(cell_of(&colored, "┌").fg, Color::Reset, "border");
+        assert_eq!(colored[(1, 4)].fg, Color::Magenta, "cursor");
+        assert_eq!(colored[(3, 4)].fg, Color::Yellow, "matched text");
+        assert_eq!(colored[(5, 4)].fg, Color::Reset, "unmatched text");
+        let status = "1 / 1 · permission denied · Enter accept · Esc normal";
+        for (x, character) in status.chars().enumerate() {
+            let cell = &colored[(x as u16, 7)];
+            assert_eq!(cell.symbol(), character.encode_utf8(&mut [0; 4]));
+            assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
+        }
+
+        let plain = drawn(Theme::plain(), false);
+        assert_eq!(cell_of(&plain, "I").fg, Color::Reset);
+        assert_eq!(cell_of(&plain, "┌").fg, Color::Reset);
+        assert_eq!(plain[(3, 4)].fg, Color::Yellow, "match highlight is kept");
     }
 }
