@@ -80,7 +80,7 @@ impl<'de> Deserialize<'de> for HexColor {
 ///
 /// ```toml
 /// preset = "nord"
-/// matched = "#ffcc00"
+/// yellow = "#ffcc00"
 /// ```
 ///
 /// Overrides need a palette preset; combining them with `ansi` or `plain` is
@@ -112,7 +112,7 @@ pub struct ThemeConfig {
     /// Characters that matched the query.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub yellow: Option<HexColor>,
-    /// Reserved for errors.
+    /// The status line when the search reports an error.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub red: Option<HexColor>,
     /// The `> ` cursor.
@@ -283,6 +283,7 @@ impl Palette {
             preview_number: fg(self.muted),
             preview_focus: selected,
             preview_note: fg(self.muted),
+            error: bold(self.red),
         }
     }
 }
@@ -362,5 +363,33 @@ mod tests {
         let original = config("preset = \"dracula\"\npink = \"#ff00aa\"").unwrap();
         let text = toml::to_string(&original).unwrap();
         assert_eq!(config(&text).unwrap(), original);
+    }
+
+    #[test]
+    fn palette_selection_stays_visible_without_colors() {
+        let mut theme = config("preset = \"nord\"").unwrap().theme().unwrap();
+        assert!(theme.selected.bg.is_some());
+        theme.clear_colors();
+        assert_eq!(theme.selected.bg, None);
+        assert!(theme.selected.add_modifier.contains(Modifier::REVERSED));
+        assert!(
+            theme
+                .preview_focus
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            !theme.border.add_modifier.contains(Modifier::REVERSED),
+            "only background highlights fall back to reverse video"
+        );
+    }
+
+    #[test]
+    fn red_colors_the_error_status_line() {
+        let theme = config("preset = \"dracula\"\nred = \"#ff0000\"")
+            .unwrap()
+            .theme()
+            .unwrap();
+        assert_eq!(theme.error.fg, Some(Color::Rgb(255, 0, 0)));
     }
 }

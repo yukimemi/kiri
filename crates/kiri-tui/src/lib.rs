@@ -752,7 +752,13 @@ impl Finder {
             Paragraph::new(format!(
                 "{status}{marks} · Enter accept{preview} · {mode_help}"
             ))
-            .style(theme.status),
+            .style(
+                if self.snapshot.as_ref().is_some_and(|s| s.error.is_some()) {
+                    theme.error
+                } else {
+                    theme.status
+                },
+            ),
             status_area,
         );
     }

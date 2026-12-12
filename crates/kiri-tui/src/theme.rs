@@ -39,6 +39,8 @@ pub struct Theme {
     pub preview_focus: Style,
     /// Notes in the preview (`[binary file]`, errors, `…`).
     pub preview_note: Style,
+    /// The status line when the search reports an error.
+    pub error: Style,
 }
 
 impl Default for Theme {
@@ -60,6 +62,7 @@ impl Default for Theme {
             preview_number: Style::default(),
             preview_focus: Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
             preview_note: Style::default().add_modifier(Modifier::DIM),
+            error: Style::default().add_modifier(Modifier::BOLD),
         }
     }
 }
@@ -100,7 +103,13 @@ impl Theme {
             &mut self.preview_number,
             &mut self.preview_focus,
             &mut self.preview_note,
+            &mut self.error,
         ] {
+            // Without its background a surface highlight would vanish; keep it
+            // visible with reverse video instead.
+            if style.bg.is_some() {
+                style.add_modifier |= Modifier::REVERSED;
+            }
             style.fg = None;
             style.bg = None;
             style.underline_color = None;
@@ -128,6 +137,7 @@ impl Theme {
             preview_number: Style::default().fg(Color::DarkGray),
             preview_focus: Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
             preview_note: Style::default().add_modifier(Modifier::DIM),
+            error: Style::default().add_modifier(Modifier::BOLD),
         }
     }
 }
