@@ -13,8 +13,8 @@ crossterm.workspace = true
 ratatui.workspace = true
 serde.workspace = true
 tokio.workspace = true
-kiri-core = { path = "../kiri-core", version = "0.6.0" }
-kiri-protocol = { path = "../kiri-protocol", version = "0.6.0" }
+kiri-core = { path = "../kiri-core", version = "0.7.0" }
+kiri-protocol = { path = "../kiri-protocol", version = "0.7.0" }
 unicode-width = "0.2.3"
 
 [dev-dependencies]
