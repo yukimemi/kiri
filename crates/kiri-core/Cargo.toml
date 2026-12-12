@@ -12,7 +12,7 @@ grep-regex.workspace = true
 grep-searcher.workspace = true
 nucleo-matcher.workspace = true
 regex.workspace = true
-kiri-migemo = { path = "../kiri-migemo", version = "0.7.0" }
+kiri-migemo = { path = "../kiri-migemo", version = "0.8.0" }
 serde.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
