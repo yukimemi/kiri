@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use kiri_core::{
     CaseSensitivity, FilesOptions, GrepOptions, MatcherMode, SessionOptions, SortOrder,
 };
-use kiri_tui::InputMode;
+use kiri_tui::{InputMode, ThemeConfig};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
@@ -45,6 +45,9 @@ struct SorterOptions {
 #[serde(deny_unknown_fields)]
 pub struct UiConfig {
     pub initial_mode: InputMode,
+    /// `[ui.theme]`: a preset plus optional per-color overrides.
+    #[serde(default)]
+    pub theme: ThemeConfig,
 }
 
 /// What the background update check does after an interactive command.
@@ -370,6 +373,26 @@ empty_query_order = "modified"
         fs::write(&path, "[ui]\ninitial_mode = \"normal\"\n")?;
         assert_eq!(load(Some(&path))?.ui.initial_mode, InputMode::Normal);
         fs::write(&path, "[ui]\ninitial_mode = \"invalid\"\n")?;
+        assert!(load(Some(&path)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn theme_section_selects_a_preset_with_overrides() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "")?;
+        assert!(load(Some(&path))?.ui.theme.theme().is_ok());
+        fs::write(
+            &path,
+            "[ui.theme]\npreset = \"nord\"\nyellow = \"#ffcc00\"\n",
+        )?;
+        let theme = load(Some(&path))?.ui.theme.theme()?;
+        assert_eq!(
+            theme.matched.fg,
+            Some(kiri_tui::ratatui::style::Color::Rgb(0xff, 0xcc, 0x00))
+        );
+        fs::write(&path, "[ui.theme]\npreset = \"neon\"\n")?;
         assert!(load(Some(&path)).is_err());
         Ok(())
     }

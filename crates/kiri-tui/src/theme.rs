@@ -24,7 +24,8 @@ pub struct Theme {
     pub selected: Style,
     /// The `> ` cursor in front of the selected row.
     pub cursor: Style,
-    /// Characters that matched the query.
+    /// Characters that matched the query. On selected rows, a low-contrast
+    /// RGB foreground on an RGB background is replaced and underlined.
     pub matched: Style,
     /// `[x]` checkbox of a marked row (with `multi`).
     pub marked: Style,
@@ -38,6 +39,8 @@ pub struct Theme {
     pub preview_focus: Style,
     /// Notes in the preview (`[binary file]`, errors, `…`).
     pub preview_note: Style,
+    /// The status line when the search reports an error.
+    pub error: Style,
 }
 
 impl Default for Theme {
@@ -59,11 +62,30 @@ impl Default for Theme {
             preview_number: Style::default(),
             preview_focus: Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
             preview_note: Style::default().add_modifier(Modifier::DIM),
+            error: Style::default().add_modifier(Modifier::BOLD),
         }
     }
 }
 
 impl Theme {
+    pub(super) fn selected_match(&self) -> Style {
+        let (Some(Color::Rgb(fr, fg, fb)), Some(Color::Rgb(br, bg, bb))) =
+            (self.matched.fg, self.matched.bg.or(self.selected.bg))
+        else {
+            return self.matched;
+        };
+        let foreground = relative_luminance(fr, fg, fb);
+        let background = relative_luminance(br, bg, bb);
+        // WCAG AA minimum for ordinary text.
+        if contrast_ratio(foreground, background) < 4.5 {
+            self.matched
+                .fg(contrasting_text(background))
+                .add_modifier(Modifier::UNDERLINED)
+        } else {
+            self.matched
+        }
+    }
+
     pub(super) fn clear_colors(&mut self) {
         for style in [
             &mut self.border,
@@ -81,7 +103,13 @@ impl Theme {
             &mut self.preview_number,
             &mut self.preview_focus,
             &mut self.preview_note,
+            &mut self.error,
         ] {
+            // Without its background a surface highlight would vanish; keep it
+            // visible with reverse video instead.
+            if style.bg.is_some() {
+                style.add_modifier |= Modifier::REVERSED;
+            }
             style.fg = None;
             style.bg = None;
             style.underline_color = None;
@@ -109,6 +137,31 @@ impl Theme {
             preview_number: Style::default().fg(Color::DarkGray),
             preview_focus: Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
             preview_note: Style::default().add_modifier(Modifier::DIM),
+            error: Style::default().add_modifier(Modifier::BOLD),
         }
+    }
+}
+
+pub(super) fn relative_luminance(r: u8, g: u8, b: u8) -> f64 {
+    let linear = |channel: u8| {
+        let srgb = f64::from(channel) / 255.0;
+        if srgb <= 0.04045 {
+            srgb / 12.92
+        } else {
+            ((srgb + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
+fn contrast_ratio(a: f64, b: f64) -> f64 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+pub(super) fn contrasting_text(background: f64) -> Color {
+    if contrast_ratio(0.0, background) >= contrast_ratio(1.0, background) {
+        Color::Rgb(0, 0, 0)
+    } else {
+        Color::Rgb(255, 255, 255)
     }
 }

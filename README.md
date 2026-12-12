@@ -52,6 +52,25 @@ mode tags, selected row, matches, marks, status, preview); the default follows t
 terminal's 16 ANSI colors and `Theme::plain()` is the monochrome look. The default
 selection reverses the terminal's foreground and background. `NO_COLOR`
 suppresses colors without removing text attributes such as reverse video.
+Applications can offer colors in their own configuration file the way they offer
+the matcher or sort order: embed `kiri_tui::ThemeConfig` (serde) in your config and
+call `.theme()` (or `.theme_or(ThemePreset::CatppuccinMocha)` to choose your own
+default preset) to get a `Theme`:
+
+```toml
+[theme]
+preset = "nord"        # ansi | plain | catppuccin-mocha | catppuccin-latte | nord |
+                       # dracula | tokyo-night | one-half-dark | solarized-dark | solarized-light
+yellow = "#ffcc00"     # optional overrides: surface overlay muted blue purple green yellow red pink
+```
+
+`ansi` (the default) follows the terminal's palette. Truecolor presets use a
+contrasting foreground for ordinary text on the selected row and focused preview
+line. If a match color has low contrast on the selected row, the match uses a
+contrasting foreground and an underline instead. Other ordinary text keeps the
+terminal's foreground. Color overrides require a truecolor preset, not `ansi`
+or `plain`. Unknown presets, malformed colors and misspelled keys are errors.
+`kiri` itself reads this as `[ui.theme]`.
 Migrating from 0.6: `Options` gained the `theme` field, so build it with
 `Options { ..., ..Default::default() }` instead of listing every field.
 For live candidate sources, create a `kiri_core::Session` and feed its
@@ -154,6 +173,9 @@ empty_query_order = "recency:desc, alphabetical:asc"
 
 [ui]
 initial_mode = "insert"
+
+[ui.theme]
+preset = "ansi"        # or a palette preset; see "Embed kiri in Rust"
 
 [history]
 enabled = true

@@ -226,6 +226,16 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
         preview,
         selected,
         initial_mode: args.initial_mode.unwrap_or(config.ui.initial_mode),
+        // `--filter` never draws a UI, so a bad `[ui.theme]` must not break it.
+        theme: if filtering {
+            Default::default()
+        } else {
+            config
+                .ui
+                .theme
+                .theme()
+                .context("invalid [ui.theme] configuration")?
+        },
         ..Default::default()
     };
     let result = if picker == "grep" {

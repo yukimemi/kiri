@@ -375,6 +375,32 @@ mod tests {
     }
 
     #[test]
+    fn palette_preview_focus_colors_only_the_focused_content() {
+        use ratatui::{buffer::Buffer, layout::Rect, style::Color, widgets::Widget};
+
+        let theme = crate::ThemeConfig {
+            preset: Some(crate::ThemePreset::CatppuccinLatte),
+            ..crate::ThemeConfig::default()
+        }
+        .theme()
+        .unwrap();
+        let rows = render(&excerpt(1, 2, Some(2), false), 16, 2, &mut 0, &theme);
+        let area = Rect::new(0, 0, 16, 2);
+        let mut buffer = Buffer::empty(area);
+        ratatui::widgets::Paragraph::new(rows).render(area, &mut buffer);
+
+        let normal = &buffer[(2, 0)];
+        let focused = &buffer[(2, 1)];
+        assert_eq!(normal.symbol(), "l");
+        assert_eq!(focused.symbol(), "l");
+        assert_eq!((normal.fg, normal.bg), (Color::Reset, Color::Reset));
+        assert_eq!(
+            (focused.fg, focused.bg),
+            (Color::Rgb(0, 0, 0), Color::Rgb(0xcc, 0xd0, 0xda)),
+        );
+    }
+
+    #[test]
     fn reports_binary_and_error_files() {
         let binary = Preview {
             binary: true,
