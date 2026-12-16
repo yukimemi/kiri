@@ -6,8 +6,8 @@ use kiri_core::{
     SessionOptions, Snapshot, preview, spawn_files,
 };
 use kiri_protocol::{
-    Event, Request, ResumeState, SearchOptions, SnapshotData, Source, VERSION, read_frame,
-    write_frame,
+    Event, Request, ResumeState, SearchOptions, Source, VERSION, read_frame, write_frame,
+    write_snapshot,
 };
 use tokio::{
     io::{self, AsyncWrite, AsyncWriteExt},
@@ -17,7 +17,7 @@ use tokio::{
 
 use crate::{
     config::{Config, HistoryConfig},
-    history,
+    git_files, history,
 };
 
 /// Largest window a client may request on either side of the focused line.
@@ -273,6 +273,14 @@ impl Worker {
                 });
                 Engine::Items(session)
             }
+            Source::GitFiles { root } => {
+                let cwd = PathBuf::from(root);
+                ensure!(cwd.is_absolute(), "Git files root must be absolute");
+                let search = self.search_options("items", query, &overrides)?;
+                let (session, input) = Session::start(search);
+                git_files::spawn(cwd, input);
+                Engine::Items(session)
+            }
             Source::Grep { root, options } => {
                 let mut grep =
                     self.config
@@ -334,10 +342,6 @@ impl Worker {
             .sessions
             .get_mut(&session_id)
             .ok_or_else(|| anyhow::anyhow!("unknown session {session_id}"))?;
-        ensure!(
-            !matches!(session.engine, Engine::Items(_)),
-            "items cannot be previewed"
-        );
         ensure!(!path.is_empty(), "preview path must not be empty");
         if let Some(job) = session.preview.take() {
             job.task.abort();
@@ -535,15 +539,7 @@ impl Worker {
                 continue;
             }
             session.published = true;
-            write_frame(
-                output,
-                &Event::Snapshot {
-                    session_id,
-                    revision: session.revision,
-                    snapshot: SnapshotData::from(snapshot.as_ref()),
-                },
-            )
-            .await?;
+            write_snapshot(output, session_id, session.revision, &snapshot).await?;
         }
         Ok(())
     }
@@ -598,6 +594,7 @@ pub async fn run(config: Config) -> Result<()> {
                     request_id,
                     version: VERSION,
                     resume: config.history.resume_enabled(),
+                    git_files: true,
                 },
             )
             .await?;
@@ -683,7 +680,49 @@ pub async fn run(config: Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiri_protocol::FileOptions;
+    use kiri_protocol::{FileOptions, Item};
+
+    #[tokio::test]
+    async fn items_session_previews_requested_file_line() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("kiri.toml");
+        std::fs::write(&config_path, "[history]\nenabled = false\n")?;
+        let path = dir.path().join("preview.txt");
+        std::fs::write(&path, "first\nselected line\nlast\n")?;
+        let path = path.to_string_lossy().into_owned();
+        let (history_requests, _history_rx) = mpsc::channel(1);
+        let (previews, mut preview_rx) = mpsc::channel(1);
+        let mut worker = Worker {
+            config: crate::config::load(Some(&config_path))?,
+            sessions: HashMap::new(),
+            notify: Arc::new(Notify::new()),
+            history: None,
+            history_requests,
+            previews,
+        };
+        worker.open(
+            1,
+            0,
+            String::new(),
+            Source::Items {
+                items: vec![Item {
+                    text: "display label".into(),
+                    value: "opaque value".into(),
+                }],
+            },
+            SearchOptions::default(),
+        )?;
+
+        worker.preview(2, 1, path.clone(), Some(2), Some(0), Some(0))?;
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), preview_rx.recv())
+            .await?
+            .expect("expected preview reply");
+        assert_eq!(reply.preview.path, path);
+        assert_eq!(reply.preview.start_line, 2);
+        assert_eq!(reply.preview.focus, Some(2));
+        assert_eq!(reply.preview.lines, ["selected line"]);
+        Ok(())
+    }
 
     fn history_config(path: PathBuf) -> HistoryConfig {
         HistoryConfig {

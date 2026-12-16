@@ -1561,6 +1561,7 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "kiri-migemo",
+ "libc",
  "nucleo-matcher",
  "regex",
  "serde",

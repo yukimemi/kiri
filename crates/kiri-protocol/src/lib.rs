@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, ensure};
 use kiri_core::{CaseSensitivity, MatchKind, MatcherMode, Preview, Snapshot, SortOrder};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::borrow::Cow;
+use std::{borrow::Cow, io::Write};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const VERSION: u32 = 2;
@@ -49,6 +49,10 @@ pub enum Source {
     Items {
         items: Vec<Item>,
     },
+    /// Tracked files in the worktree containing the client's absolute `root`.
+    GitFiles {
+        root: String,
+    },
 }
 
 /// Stable selection identity across searches; candidate IDs are session-local.
@@ -59,8 +63,8 @@ pub struct ResumeSelection {
     pub column: Option<u32>,
 }
 
-/// A completed interactive files or grep picker's search state. Custom item
-/// sources and their editor callbacks are deliberately not persisted.
+/// A completed interactive files or grep picker's search state. Git files
+/// and custom items are deliberately not persisted in the shared store.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ResumeState {
     pub source: Source,
@@ -152,30 +156,96 @@ pub struct SnapshotData<'a> {
     pub error: Option<&'a str>,
 }
 
-impl<'a> From<&'a Snapshot> for SnapshotData<'a> {
-    fn from(snapshot: &'a Snapshot) -> Self {
-        Self {
-            query: &snapshot.query,
+fn encoded_len(message: &impl Serialize) -> Result<usize> {
+    #[derive(Default)]
+    struct ByteCount(usize);
+
+    impl Write for ByteCount {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut count = ByteCount::default();
+    message
+        .serialize(&mut rmp_serde::Serializer::new(&mut count).with_struct_map())
+        .context("measuring MessagePack frame")?;
+    Ok(count.0)
+}
+
+impl<'a> SnapshotData<'a> {
+    fn bounded(snapshot: &'a Snapshot, session_id: u64, revision: u64) -> Result<Self> {
+        let envelope_size = |query, error| {
+            encoded_len(&Event::Snapshot {
+                session_id,
+                revision,
+                snapshot: Self {
+                    query,
+                    discovering: snapshot.discovering,
+                    matching: snapshot.matching,
+                    candidates: snapshot.candidates,
+                    matched: snapshot.matched,
+                    results: Vec::new(),
+                    error,
+                },
+            })
+        };
+
+        let mut query = snapshot.query.as_str();
+        let mut error = snapshot.error.as_deref();
+        let mut size = envelope_size(query, error)?;
+        if size > MAX_FRAME_SIZE {
+            // Each nonempty string can add up to four bytes to its empty header.
+            let mut remaining = MAX_FRAME_SIZE - envelope_size("", error.map(|_| ""))? - 8;
+            query = &query[..query.floor_char_boundary(remaining)];
+            remaining -= query.len();
+            error = error.map(|error| &error[..error.floor_char_boundary(remaining)]);
+            size = envelope_size(query, error)?;
+        }
+
+        let mut results = Vec::new();
+        for result in &snapshot.results {
+            let count = results.len() + 1;
+            // The envelope already includes the one-byte empty array header.
+            let header_growth = match count {
+                16 | 65_536 => 2,
+                _ => 0,
+            };
+            let remaining = MAX_FRAME_SIZE.saturating_sub(size + header_growth);
+            if result.candidate.text.len() + result.candidate.value.len() > remaining {
+                break;
+            }
+            let entry = Match {
+                id: result.candidate.id,
+                text: &result.candidate.text,
+                value: String::from_utf8_lossy(&result.candidate.value),
+                score: result.score,
+                kind: &result.kind,
+                ranges: &result.ranges,
+                line: result.candidate.location.map(|location| location.line),
+                column: result.candidate.location.map(|location| location.column),
+            };
+            size += header_growth + encoded_len(&entry)?;
+            if size > MAX_FRAME_SIZE {
+                break;
+            }
+            results.push(entry);
+        }
+
+        Ok(Self {
+            query,
             discovering: snapshot.discovering,
             matching: snapshot.matching,
             candidates: snapshot.candidates,
             matched: snapshot.matched,
-            results: snapshot
-                .results
-                .iter()
-                .map(|result| Match {
-                    id: result.candidate.id,
-                    text: &result.candidate.text,
-                    value: String::from_utf8_lossy(&result.candidate.value),
-                    score: result.score,
-                    kind: &result.kind,
-                    ranges: &result.ranges,
-                    line: result.candidate.location.map(|location| location.line),
-                    column: result.candidate.location.map(|location| location.column),
-                })
-                .collect(),
-            error: snapshot.error.as_deref(),
-        }
+            results,
+            error,
+        })
     }
 }
 
@@ -187,6 +257,8 @@ pub enum Event<'a> {
         version: u32,
         /// Whether the shared resume store is enabled (optional v2 extension).
         resume: bool,
+        /// Whether the `git_files` source is supported (optional v2 extension).
+        git_files: bool,
     },
     Ack {
         request_id: u64,
@@ -257,6 +329,24 @@ pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
     writer.write_all(&payload).await?;
     writer.flush().await?;
     Ok(())
+}
+
+/// Write the longest ranked prefix that fits in one snapshot frame.
+pub async fn write_snapshot<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    session_id: u64,
+    revision: u64,
+    snapshot: &Snapshot,
+) -> Result<()> {
+    write_frame(
+        writer,
+        &Event::Snapshot {
+            session_id,
+            revision,
+            snapshot: SnapshotData::bounded(snapshot, session_id, revision)?,
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -443,6 +533,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn git_files_capability_and_source_round_trip_in_v2() {
+        #[derive(Deserialize)]
+        struct Hello {
+            version: u32,
+            git_files: bool,
+        }
+        let hello: Hello = round_trip(&Event::Hello {
+            request_id: 1,
+            version: VERSION,
+            resume: false,
+            git_files: true,
+        })
+        .await;
+        assert_eq!(hello.version, 2);
+        assert!(hello.git_files);
+
+        let cwd = "C:\\src\\repo\\nested";
+        let wire: HashMap<String, String> =
+            round_trip(&Source::GitFiles { root: cwd.into() }).await;
+        assert_eq!(wire["type"], "git_files");
+        let source = round_trip(&wire).await;
+        assert!(matches!(source, Source::GitFiles { root } if root == cwd));
+    }
+
+    #[tokio::test]
     async fn preview_request_round_trips_with_optional_window() {
         let Request::Preview {
             request_id,
@@ -552,16 +667,7 @@ mod tests {
             error: None,
         };
         let mut bytes = Vec::new();
-        write_frame(
-            &mut bytes,
-            &Event::Snapshot {
-                session_id: 1,
-                revision: 1,
-                snapshot: SnapshotData::from(&snapshot),
-            },
-        )
-        .await
-        .unwrap();
+        write_snapshot(&mut bytes, 1, 1, &snapshot).await.unwrap();
         #[derive(Deserialize)]
         struct Wire {
             snapshot: WireSnapshot,
@@ -579,6 +685,108 @@ mod tests {
         assert!(keys(0).iter().any(|key| key == "line"));
         assert!(keys(0).iter().any(|key| key == "column"));
         assert!(!keys(1).iter().any(|key| key == "line" || key == "column"));
+    }
+
+    #[tokio::test]
+    async fn snapshot_keeps_all_140000_short_items_that_fit() {
+        let count = 140_000;
+        let snapshot = Snapshot {
+            revision: 1,
+            history_revision: 0,
+            query: String::new(),
+            discovering: false,
+            matching: false,
+            candidates: count,
+            matched: count,
+            results: (0..count)
+                .map(|id| {
+                    let text = id.to_string();
+                    SearchMatch {
+                        candidate: Arc::new(Candidate {
+                            id: id as u64,
+                            value: text.as_bytes().to_vec(),
+                            text,
+                            size: None,
+                            modified: None,
+                            location: None,
+                        }),
+                        score: 0,
+                        kind: MatchKind::All,
+                        ranges: Vec::new(),
+                    }
+                })
+                .collect(),
+            error: None,
+        };
+        let mut bytes = Vec::new();
+        write_snapshot(&mut bytes, 1, 1, &snapshot).await.unwrap();
+
+        #[derive(Deserialize)]
+        struct Wire {
+            snapshot: WireSnapshot,
+        }
+        #[derive(Deserialize)]
+        struct WireSnapshot {
+            matched: usize,
+            results: Vec<WireMatch>,
+        }
+        #[derive(Deserialize)]
+        struct WireMatch {
+            value: String,
+        }
+        let wire: Wire = read_frame(&mut bytes.as_slice()).await.unwrap().unwrap();
+        assert_eq!(wire.snapshot.matched, count);
+        assert_eq!(wire.snapshot.results.len(), count);
+        assert_eq!(wire.snapshot.results.last().unwrap().value, "139999");
+    }
+
+    #[tokio::test]
+    async fn oversized_snapshot_keeps_ranked_prefix_and_full_match_count() {
+        let mut first = candidate(93, None);
+        first.ranges = vec![(8, 11)];
+        let mut oversized = candidate(71, None);
+        // The text fits on its own; the densely highlighted result does not.
+        let repeats = MAX_FRAME_SIZE / 10;
+        Arc::get_mut(&mut oversized.candidate).unwrap().text = "a ".repeat(repeats);
+        oversized.ranges = (0..repeats).map(|i| (i * 2, i * 2 + 1)).collect();
+        let snapshot = Snapshot {
+            revision: 1,
+            history_revision: 0,
+            query: "a".into(),
+            discovering: false,
+            matching: false,
+            candidates: 500_000,
+            matched: 100_000,
+            results: vec![first, candidate(17, None), oversized, candidate(4, None)],
+            error: None,
+        };
+        let mut bytes = Vec::new();
+        write_snapshot(&mut bytes, u64::MAX, u64::MAX, &snapshot)
+            .await
+            .unwrap();
+        assert!(bytes.len() <= MAX_FRAME_SIZE + 4);
+
+        #[derive(Deserialize)]
+        struct Wire {
+            snapshot: WireSnapshot,
+        }
+        #[derive(Deserialize)]
+        struct WireSnapshot {
+            matched: usize,
+            results: Vec<WireMatch>,
+        }
+        #[derive(Deserialize)]
+        struct WireMatch {
+            id: u64,
+            ranges: Vec<(usize, usize)>,
+        }
+        let wire: Wire = read_frame(&mut bytes.as_slice()).await.unwrap().unwrap();
+        assert_eq!(wire.snapshot.matched, snapshot.matched);
+        let [first, second] = wire.snapshot.results.as_slice() else {
+            panic!("expected exactly the two highest-ranked results");
+        };
+        assert_eq!((first.id, second.id), (93, 17));
+        assert_eq!(first.ranges, [(8, 11)]);
     }
 
     #[tokio::test]

@@ -187,6 +187,7 @@ fn validate_resume(state: &ResumeState) -> Result<()> {
     let root = match &state.source {
         Source::Files { root, .. } | Source::Grep { root, .. } => root,
         Source::Items { .. } => anyhow::bail!("custom items cannot be persisted for resume"),
+        Source::GitFiles { .. } => anyhow::bail!("Git files cannot be persisted for shared resume"),
     };
     ensure!(
         Path::new(root).is_absolute(),
@@ -323,13 +324,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resume_rejects_non_file_sources_without_overwriting_saved_state() -> Result<()> {
+    async fn resume_rejects_editor_only_sources_without_overwriting_saved_state() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let settings = config(dir.path().join("history.sqlite3"));
         save_resume(&settings, resume_state(dir.path())).await?;
-        let mut invalid = resume_state(dir.path());
-        invalid.source = Source::Items { items: vec![] };
-        assert!(save_resume(&settings, invalid).await.is_err());
+        for source in [
+            Source::Items { items: vec![] },
+            Source::GitFiles {
+                root: dir.path().to_str().unwrap().into(),
+            },
+        ] {
+            let mut invalid = resume_state(dir.path());
+            invalid.source = source;
+            assert!(save_resume(&settings, invalid).await.is_err());
+        }
         assert!(matches!(
             load_resume(&settings).await?.unwrap().source,
             Source::Grep { .. }
