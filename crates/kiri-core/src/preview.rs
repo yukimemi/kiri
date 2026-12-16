@@ -4,7 +4,7 @@
 
 use serde::Serialize;
 use std::{
-    fs::File,
+    fs::OpenOptions,
     io::{BufRead, BufReader, Read, Seek},
     path::{Path, PathBuf},
 };
@@ -76,9 +76,17 @@ pub fn preview_blocking(path: &Path, options: &PreviewOptions) -> Preview {
 }
 
 fn read(path: &Path, options: &PreviewOptions) -> std::io::Result<Preview> {
-    let file = File::open(path)?;
-    if file.metadata()?.is_dir() {
-        return Err(std::io::Error::other("is a directory"));
+    let mut open = OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A FIFO without a writer would block before we can check its type.
+        open.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = open.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
     }
     let mut head = Vec::with_capacity(8192);
     (&file).take(8192).read_to_end(&mut head)?;

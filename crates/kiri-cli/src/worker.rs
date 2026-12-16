@@ -6,8 +6,8 @@ use kiri_core::{
     SessionOptions, Snapshot, preview, spawn_files,
 };
 use kiri_protocol::{
-    Event, Request, ResumeState, SearchOptions, SnapshotData, Source, VERSION, read_frame,
-    write_frame,
+    Event, Request, ResumeState, SearchOptions, Source, VERSION, read_frame, write_frame,
+    write_snapshot,
 };
 use tokio::{
     io::{self, AsyncWrite, AsyncWriteExt},
@@ -539,15 +539,7 @@ impl Worker {
                 continue;
             }
             session.published = true;
-            write_frame(
-                output,
-                &Event::Snapshot {
-                    session_id,
-                    revision: session.revision,
-                    snapshot: SnapshotData::from(snapshot.as_ref()),
-                },
-            )
-            .await?;
+            write_snapshot(output, session_id, session.revision, &snapshot).await?;
         }
         Ok(())
     }
