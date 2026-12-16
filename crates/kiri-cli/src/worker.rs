@@ -17,7 +17,7 @@ use tokio::{
 
 use crate::{
     config::{Config, HistoryConfig},
-    history,
+    git_files, history,
 };
 
 /// Largest window a client may request on either side of the focused line.
@@ -271,6 +271,14 @@ impl Worker {
                         }
                     }
                 });
+                Engine::Items(session)
+            }
+            Source::GitFiles { root } => {
+                let cwd = PathBuf::from(root);
+                ensure!(cwd.is_absolute(), "Git files root must be absolute");
+                let search = self.search_options("items", query, &overrides)?;
+                let (session, input) = Session::start(search);
+                git_files::spawn(cwd, input);
                 Engine::Items(session)
             }
             Source::Grep { root, options } => {
@@ -594,6 +602,7 @@ pub async fn run(config: Config) -> Result<()> {
                     request_id,
                     version: VERSION,
                     resume: config.history.resume_enabled(),
+                    git_files: true,
                 },
             )
             .await?;

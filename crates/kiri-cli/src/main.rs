@@ -1,4 +1,5 @@
 mod config;
+mod git_files;
 mod history;
 mod update;
 mod worker;
@@ -152,6 +153,7 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
                 Source::Files { root, options } => ("files", root, options),
                 Source::Grep { root, options } => ("grep", root, options),
                 Source::Items { .. } => anyhow::bail!("cannot resume an items picker"),
+                Source::GitFiles { .. } => anyhow::bail!("cannot resume a Git files picker"),
             };
             let input = (picker, Some(PathBuf::from(root)), options.clone());
             resume = Some(state);
