@@ -229,6 +229,8 @@ Available sort keys: `score`, `recency`, `frequency`, `frecency`, `alphabetical`
 
 ## Development
 
+For Rust callers reading subscriptions, `kiri_core::Snapshot::error` remains `Option<String>` and reports search failures. Read `Snapshot::warning` separately for label-render failures. Code constructing snapshots or matches with struct literals must supply the new `Snapshot::warning` and `SearchMatch::label` fields; use `None` when no warning or formatted label is present.
+
 ```sh
 cargo make check
 cargo run --release -p kiri-core --example latency -- 10000

@@ -1,5 +1,5 @@
 use crate::{
-    Candidate, HistoryMap, SearchDiagnostic, SearchMatch, Snapshot,
+    Candidate, HistoryMap, SearchMatch, Snapshot,
     display::LabelOverlap,
     matcher::{CaseSensitivity, MatcherMode, MatcherState, Prepared, requires_migemo},
     provider::ProviderEvent,
@@ -108,8 +108,8 @@ impl Session {
     }
 
     /// Format labels when publishing results, leaving matching, ranking and
-    /// candidates unchanged. On error, use the original label and report the
-    /// error in the snapshot.
+    /// candidates unchanged. On failure, use the original label and report a
+    /// warning in the snapshot.
     pub fn start_with_display(
         options: SessionOptions,
         format: impl FnMut(&str) -> Result<String, String> + Send + 'static,
@@ -142,6 +142,7 @@ impl Session {
             matched: 0,
             results: Vec::new(),
             error: None,
+            warning: None,
         }));
         let cancel = CancellationToken::new();
         let actor_cancel = cancel.clone();
@@ -468,8 +469,8 @@ impl Actor {
                 .query_error
                 .as_ref()
                 .or(self.source_error.as_ref())
-                .map(|error| SearchDiagnostic::SearchFailed(error.clone()))
-                .or_else(|| display_error.map(SearchDiagnostic::LabelRender)),
+                .cloned(),
+            warning: display_error,
         }));
         self.dirty = false;
         self.last_publish = Instant::now();
@@ -623,10 +624,24 @@ mod tests {
         assert_eq!(clipped.ranges, [(0, 4)]);
         assert!(snapshot.results[1].ranges.is_empty());
         assert_eq!(snapshot.results[2].ranges, [(1, 7)]);
-        assert!(matches!(
-            &snapshot.error,
-            Some(SearchDiagnostic::LabelRender(error)) if error == "cannot format label"
-        ));
+        assert_eq!(snapshot.error.as_deref(), None);
+        assert_eq!(snapshot.warning.as_deref(), Some("cannot format label"));
+    }
+
+    #[tokio::test]
+    async fn provider_errors_remain_readable_as_optional_string_slices() {
+        let (session, input) = Session::start(SessionOptions::default());
+        let mut rx = session.subscribe();
+        input
+            .send(ProviderEvent::Error("discovery failed".into()))
+            .await
+            .unwrap();
+        drop(input);
+
+        let snapshot = wait_for(&mut rx, |s| !s.discovering && !s.matching).await;
+        let error: Option<&str> = snapshot.error.as_deref();
+        assert_eq!(error, Some("discovery failed"));
+        assert_eq!(snapshot.warning.as_deref(), None);
     }
 
     #[tokio::test]

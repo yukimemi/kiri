@@ -2,9 +2,7 @@
 //! MessagePack map. Each frame is independent and limited to MAX_FRAME_SIZE.
 
 use anyhow::{Context, Result, ensure};
-use kiri_core::{
-    CaseSensitivity, MatchKind, MatcherMode, Preview, SearchDiagnostic, Snapshot, SortOrder,
-};
+use kiri_core::{CaseSensitivity, MatchKind, MatcherMode, Preview, Snapshot, SortOrder};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{borrow::Cow, io::Write};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -204,11 +202,8 @@ impl<'a> SnapshotData<'a> {
         };
 
         let mut query = snapshot.query.as_str();
-        let (mut error, warning) = match &snapshot.error {
-            Some(SearchDiagnostic::SearchFailed(message)) => (Some(message.as_str()), None),
-            Some(SearchDiagnostic::LabelRender(message)) => (None, Some(message.as_str())),
-            None => (None, None),
-        };
+        let mut error = snapshot.error.as_deref();
+        let mut warning = snapshot.warning.as_deref();
         let mut size = envelope_size(query, error, None)?;
         if size > MAX_FRAME_SIZE {
             // Each nonempty string can add up to four bytes to its empty header.
@@ -289,7 +284,6 @@ impl<'a> SnapshotData<'a> {
             }
         }
 
-        let mut warning = warning;
         if warning.is_some() {
             let extra = envelope_size(query, error, warning)? - envelope_size(query, error, None)?;
             if extra > MAX_FRAME_SIZE - size {
@@ -728,6 +722,7 @@ mod tests {
             matched: 2,
             results: vec![grep, candidate(2, None)],
             error: None,
+            warning: None,
         };
         let mut bytes = Vec::new();
         write_snapshot(&mut bytes, 1, 1, &snapshot).await.unwrap();
@@ -795,6 +790,7 @@ mod tests {
                 matched: 2,
                 results: vec![first, second],
                 error: None,
+                warning: None,
             };
             let mut bytes = Vec::new();
             write_snapshot(&mut bytes, 1, 1, &snapshot).await.unwrap();
@@ -844,6 +840,7 @@ mod tests {
                 })
                 .collect(),
             error: None,
+            warning: None,
         };
         let mut bytes = Vec::new();
         write_snapshot(&mut bytes, 1, 1, &snapshot).await.unwrap();
@@ -886,6 +883,7 @@ mod tests {
             matched: 100_000,
             results: vec![first, candidate(17, None), oversized, candidate(4, None)],
             error: None,
+            warning: None,
         };
         let mut bytes = Vec::new();
         write_snapshot(&mut bytes, u64::MAX, u64::MAX, &snapshot)

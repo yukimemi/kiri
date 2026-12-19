@@ -30,7 +30,7 @@ use crossterm::{
         enable_raw_mode,
     },
 };
-use kiri_core::{Candidate, SearchDiagnostic, SearchMatch, Snapshot};
+use kiri_core::{Candidate, SearchMatch, Snapshot};
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
@@ -590,12 +590,10 @@ impl Finder {
             selected,
             preview: self.pane.as_ref().map_or(Some(false), Pane::preference),
             accepted,
-            savable: !matches!(
-                self.snapshot
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.error.as_ref()),
-                Some(SearchDiagnostic::SearchFailed(_))
-            ),
+            savable: self
+                .snapshot
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.error.is_none()),
         }
     }
 
@@ -726,12 +724,16 @@ impl Finder {
             } else {
                 ""
             };
-            let error = snapshot.error.as_ref().map_or(Cow::Borrowed(""), |error| {
-                Cow::Owned(format!(" · {}", display(error.message())))
-            });
+            let diagnostic = snapshot
+                .error
+                .as_deref()
+                .or(snapshot.warning.as_deref())
+                .map_or(Cow::Borrowed(""), |message| {
+                    Cow::Owned(format!(" · {}", display(message)))
+                });
             format!(
                 "{} / {}{}{}",
-                snapshot.matched, snapshot.candidates, state, error
+                snapshot.matched, snapshot.candidates, state, diagnostic
             )
         } else {
             "Matching…".to_owned()
@@ -955,6 +957,7 @@ mod tests {
                     matched: 2,
                     results: vec![result(1), result(2)],
                     error: None,
+                    warning: None,
                 }),
                 false,
                 None,
@@ -1048,6 +1051,7 @@ mod tests {
                 matched: 1,
                 results: vec![result(1)],
                 error: None,
+                warning: None,
             })
         };
         let finder = Finder::new(
@@ -1128,6 +1132,7 @@ mod tests {
             matched: 1,
             results: vec![result(1)],
             error: None,
+            warning: None,
         });
         let mut finder = Finder::new(
             snapshot.clone(),
@@ -1156,6 +1161,7 @@ mod tests {
                 matched: 10,
                 results: (1..=10).map(result).collect(),
                 error: None,
+                warning: None,
             }),
             true,
             None,
@@ -1263,7 +1269,8 @@ mod tests {
             candidates: 1,
             matched: 1,
             results: vec![hit],
-            error: Some(SearchDiagnostic::SearchFailed("permission denied".into())),
+            error: Some("permission denied".into()),
+            warning: None,
         });
         let mut finder = Finder::new(snapshot, false, None, None, InputMode::Insert);
         finder.theme = theme;

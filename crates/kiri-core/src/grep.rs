@@ -3,8 +3,8 @@
 //! into progressive snapshots (the same `Snapshot` frontends already render).
 
 use crate::{
-    Candidate, CaseSensitivity, FilesOptions, Location, MatchKind, MatcherMode, SearchDiagnostic,
-    SearchMatch, Snapshot, display::LabelOverlap, matcher::migemo_pattern,
+    Candidate, CaseSensitivity, FilesOptions, Location, MatchKind, MatcherMode, SearchMatch,
+    Snapshot, display::LabelOverlap, matcher::migemo_pattern,
 };
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, SearcherBuilder, sinks::Lossy};
@@ -70,7 +70,7 @@ impl GrepSession {
     }
 
     /// Format labels from the relative path, hit location and shown line content.
-    /// On error, use the original label and report the error in the snapshot.
+    /// On failure, use the original label and report a warning in the snapshot.
     pub fn start_with_display(
         options: GrepOptions,
         format: impl Fn(&str, Location, &str) -> Result<String, String> + Send + Sync + 'static,
@@ -127,6 +127,7 @@ fn empty(revision: u64, query: &str, searching: bool) -> Snapshot {
         matched: 0,
         results: Vec::new(),
         error: None,
+        warning: None,
     }
 }
 
@@ -204,7 +205,7 @@ async fn search(
     let mut display_error = None;
     let mut dirty = false;
     let mut last = Instant::now() - FRAME_INTERVAL;
-    let build = |collected: &mut [Collected], searching: bool, error| {
+    let build = |collected: &mut [Collected], searching: bool, error, warning| {
         collected.sort_by(|a, b| a.key.cmp(&b.key));
         Snapshot {
             revision: query.revision,
@@ -216,6 +217,7 @@ async fn search(
             matched: collected.len(),
             results: collected.iter().map(|hit| hit.result.clone()).collect(),
             error,
+            warning,
         }
     };
     loop {
@@ -233,8 +235,7 @@ async fn search(
                     ));
                     if collected.len() >= options.limit { stop.cancel(); }
                     if collected.len() == 1 || last.elapsed() >= FRAME_INTERVAL {
-                        let error = display_error.clone().map(SearchDiagnostic::LabelRender);
-                        publish(build(&mut collected, true, error));
+                        publish(build(&mut collected, true, None, display_error.clone()));
                         last = Instant::now();
                         dirty = false;
                     } else {
@@ -244,20 +245,14 @@ async fn search(
                 None => break,
             },
             _ = tokio::time::sleep(FRAME_INTERVAL.saturating_sub(last.elapsed())), if dirty => {
-                let error = display_error.clone().map(SearchDiagnostic::LabelRender);
-                publish(build(&mut collected, true, error));
+                publish(build(&mut collected, true, None, display_error.clone()));
                 last = Instant::now();
                 dirty = false;
             }
         }
     }
-    let error = walker
-        .await
-        .ok()
-        .and_then(Result::err)
-        .map(SearchDiagnostic::SearchFailed)
-        .or_else(|| display_error.map(SearchDiagnostic::LabelRender));
-    publish(build(&mut collected, false, error));
+    let error = walker.await.ok().and_then(Result::err);
+    publish(build(&mut collected, false, error, display_error));
 }
 
 fn collect(
@@ -554,10 +549,8 @@ mod tests {
         assert_eq!(fallback.display_text(), fallback.candidate.text);
         let (start, end) = fallback.ranges[0];
         assert_eq!(&fallback.display_text()[start..end], "Hello");
-        assert!(matches!(
-            &snapshot.error,
-            Some(SearchDiagnostic::LabelRender(error)) if error == "cannot format hit"
-        ));
+        assert_eq!(snapshot.error.as_deref(), None);
+        assert_eq!(snapshot.warning.as_deref(), Some("cannot format hit"));
     }
 
     #[tokio::test]
@@ -570,10 +563,8 @@ mod tests {
         assert_eq!(settle(&session, revision).await.matched, 2);
         let revision = session.set_query("[");
         let snapshot = settle(&session, revision).await;
-        assert!(matches!(
-            &snapshot.error,
-            Some(SearchDiagnostic::SearchFailed(_))
-        ));
+        assert!(snapshot.error.as_deref().is_some());
+        assert_eq!(snapshot.warning.as_deref(), None);
         assert!(snapshot.results.is_empty());
     }
 
