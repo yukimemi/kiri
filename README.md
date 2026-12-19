@@ -81,12 +81,18 @@ provider channel while running `kiri_tui::run` on a blocking thread.
 ```sh
 kiri files
 kiri files /path/to/project
+kiri files --dirs --hidden
 kiri files --query main --matcher fuzzy
 kiri files --filter 'giji' --matcher migemo
 kiri files --sort 'recency:desc, alphabetical:asc'
 git branch | kiri
 kiri --filter foo --matcher exact
 ```
+
+`files --dirs` picks directories instead of files, excluding the search root.
+`--hidden` includes hidden entries without disabling ignore rules. Directory
+picks return absolute paths, do not open file previews, and can be resumed with
+`kiri resume`.
 
 Use `--read0` and `--print0` for NUL-delimited pipelines. `--filter` is noninteractive and returns all matches unless `--limit` is set; interactive output contains only confirmed selections, with `--multi` enabling marking via Tab. File outputs are absolute paths. Piped input requires a usable terminal console for interactive mode; use `--filter` in a non-console environment. Exit status 0 means a selection or matches, 1 no matches, 130 cancelled, and 2 an error.
 

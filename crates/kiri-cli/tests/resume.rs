@@ -120,6 +120,7 @@ fn worker_saved_search_resumes_in_cli_and_survives_worker_restart() -> Result<()
                 options: FileOptions {
                     hidden: Some(true),
                     respect_ignore: Some(false),
+                    ..Default::default()
                 },
             },
             query: "needle".into(),
@@ -171,5 +172,62 @@ fn worker_saved_search_resumes_in_cli_and_survives_worker_restart() -> Result<()
     assert_eq!(state.selected.unwrap().line, Some(1));
     assert_eq!(state.preview, Some(false));
     worker.stop()?;
+    Ok(())
+}
+
+#[test]
+fn cli_resume_preserves_hidden_directory_only_search() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("tree");
+    let hidden = root.join(".needle");
+    fs::create_dir_all(&hidden)?;
+    fs::write(root.join("needle.txt"), "")?;
+    let config = dir.path().join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "[history]\npath = {:?}\n[update]\nmode = \"off\"\n",
+            dir.path().join("history.sqlite3").to_str().unwrap()
+        ),
+    )?;
+
+    let mut worker = Worker::start(&config)?;
+    worker.send(&Request::SaveResume {
+        request_id: 2,
+        state: ResumeState {
+            source: Source::Files {
+                root: root.to_str().unwrap().into(),
+                options: FileOptions {
+                    hidden: Some(true),
+                    directories: true,
+                    ..Default::default()
+                },
+            },
+            query: "needle".into(),
+            options: SearchOptions {
+                matcher: Some(MatcherMode::Exact),
+                ..Default::default()
+            },
+            selected: None,
+            preview: None,
+        },
+    })?;
+    assert!(matches!(worker.receive()?, Reply::Ack { request_id: 2 }));
+    worker.stop()?;
+
+    let result = Command::new(env!("CARGO_BIN_EXE_kiri"))
+        .arg("--config")
+        .arg(&config)
+        .args(["resume", "--filter", "needle", "--print0"])
+        .output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        result.stdout.strip_suffix(b"\0"),
+        Some(hidden.as_os_str().as_encoded_bytes())
+    );
     Ok(())
 }

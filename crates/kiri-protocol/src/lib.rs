@@ -24,6 +24,9 @@ pub struct SearchOptions {
 pub struct FileOptions {
     pub hidden: Option<bool>,
     pub respect_ignore: Option<bool>,
+    /// For files sources, return directories instead of files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub directories: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -503,7 +506,7 @@ mod tests {
                 root: "/repo".into(),
                 options: FileOptions {
                     hidden: Some(true),
-                    respect_ignore: None,
+                    ..Default::default()
                 },
             },
             query: "needle".into(),
@@ -600,6 +603,7 @@ mod tests {
             options: FileOptions {
                 hidden: Some(true),
                 respect_ignore: Some(false),
+                ..Default::default()
             },
         })
         .await

@@ -16,6 +16,9 @@ pub struct FilesOptions {
     /// Include hidden entries when true.
     pub hidden: bool,
     pub respect_ignore: bool,
+    /// Return directories instead of files, excluding the search root.
+    #[serde(skip)]
+    pub directories: bool,
     /// Collect sizes and modification times only when requested.
     pub metadata: bool,
 }
@@ -25,6 +28,7 @@ impl Default for FilesOptions {
         Self {
             hidden: false,
             respect_ignore: true,
+            directories: false,
             metadata: false,
         }
     }
@@ -68,7 +72,13 @@ pub fn spawn_files(root: PathBuf, options: FilesOptions, input: mpsc::Sender<Pro
                         };
                     }
                 };
-                if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                if !entry.file_type().is_some_and(|kind| {
+                    if options.directories {
+                        entry.depth() > 0 && kind.is_dir()
+                    } else {
+                        kind.is_file()
+                    }
+                }) {
                     return WalkState::Continue;
                 }
                 let path = entry.path();
