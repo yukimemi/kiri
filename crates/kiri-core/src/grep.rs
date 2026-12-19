@@ -4,7 +4,7 @@
 
 use crate::{
     Candidate, CaseSensitivity, FilesOptions, Location, MatchKind, MatcherMode, SearchMatch,
-    Snapshot, matcher::migemo_pattern,
+    Snapshot, display::LabelOverlap, matcher::migemo_pattern,
 };
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, SearcherBuilder, sinks::Lossy};
@@ -55,6 +55,8 @@ struct Query {
     text: String,
 }
 
+type DisplayFormat = dyn Fn(&str, Location, &str) -> Result<String, String> + Send + Sync;
+
 pub struct GrepSession {
     query: watch::Sender<Query>,
     snapshots: watch::Receiver<Arc<Snapshot>>,
@@ -64,6 +66,19 @@ pub struct GrepSession {
 impl GrepSession {
     /// Must be called inside a Tokio runtime. Dropping the session cancels the search.
     pub fn start(options: GrepOptions) -> Self {
+        Self::start_inner(options, None)
+    }
+
+    /// Format labels from the relative path, hit location and shown line content.
+    /// On error, use the original label and report the error in the snapshot.
+    pub fn start_with_display(
+        options: GrepOptions,
+        format: impl Fn(&str, Location, &str) -> Result<String, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_inner(options, Some(Arc::new(format)))
+    }
+
+    fn start_inner(options: GrepOptions, format: Option<Arc<DisplayFormat>>) -> Self {
         let initial = Query {
             revision: 0,
             text: options.query.clone(),
@@ -71,7 +86,7 @@ impl GrepSession {
         let (query, query_rx) = watch::channel(initial);
         let (snapshot_tx, snapshots) = watch::channel(Arc::new(empty(0, &options.query, true)));
         let cancel = CancellationToken::new();
-        tokio::spawn(run(options, query_rx, snapshot_tx, cancel.clone()));
+        tokio::spawn(run(options, query_rx, snapshot_tx, cancel.clone(), format));
         Self {
             query,
             snapshots,
@@ -120,6 +135,7 @@ async fn run(
     mut query: watch::Receiver<Query>,
     snapshots: watch::Sender<Arc<Snapshot>>,
     cancel: CancellationToken,
+    format: Option<Arc<DisplayFormat>>,
 ) {
     let mut job: Option<CancellationToken> = None;
     loop {
@@ -129,7 +145,13 @@ async fn run(
         }
         let token = cancel.child_token();
         job = Some(token.clone());
-        tokio::spawn(search(options.clone(), current, snapshots.clone(), token));
+        tokio::spawn(search(
+            options.clone(),
+            current,
+            snapshots.clone(),
+            token,
+            format.clone(),
+        ));
         tokio::select! {
             _ = cancel.cancelled() => break,
             changed = query.changed() => if changed.is_err() { break },
@@ -151,8 +173,7 @@ struct Hit {
 }
 
 struct Collected {
-    candidate: Arc<Candidate>,
-    ranges: Vec<(usize, usize)>,
+    result: SearchMatch,
     key: (String, u64),
 }
 
@@ -161,6 +182,7 @@ async fn search(
     query: Query,
     snapshots: watch::Sender<Arc<Snapshot>>,
     job: CancellationToken,
+    format: Option<Arc<DisplayFormat>>,
 ) {
     let publish = |snapshot: Snapshot| {
         if !job.is_cancelled() {
@@ -179,10 +201,10 @@ async fn search(
         tokio::task::spawn_blocking(move || walk(&options, &text, hit_tx, &stop))
     };
     let mut collected: Vec<Collected> = Vec::new();
-    let mut total = 0usize;
+    let mut display_error = None;
     let mut dirty = false;
     let mut last = Instant::now() - FRAME_INTERVAL;
-    let build = |collected: &mut Vec<Collected>, total: usize, searching: bool, error| {
+    let build = |collected: &mut [Collected], searching: bool, error| {
         collected.sort_by(|a, b| a.key.cmp(&b.key));
         Snapshot {
             revision: query.revision,
@@ -190,17 +212,9 @@ async fn search(
             query: query.text.clone(),
             discovering: searching,
             matching: false,
-            candidates: total,
-            matched: total,
-            results: collected
-                .iter()
-                .map(|hit| SearchMatch {
-                    candidate: hit.candidate.clone(),
-                    score: 0,
-                    kind: MatchKind::Regex,
-                    ranges: hit.ranges.clone(),
-                })
-                .collect(),
+            candidates: collected.len(),
+            matched: collected.len(),
+            results: collected.iter().map(|hit| hit.result.clone()).collect(),
             error,
         }
     };
@@ -211,12 +225,15 @@ async fn search(
             hit = hit_rx.recv() => match hit {
                 Some(hit) => {
                     if collected.len() >= options.limit { continue; }
-                    let id = total as u64;
-                    total += 1;
-                    collected.push(collect(id, hit));
+                    collected.push(collect(
+                        collected.len() as u64,
+                        hit,
+                        format.as_deref(),
+                        &mut display_error,
+                    ));
                     if collected.len() >= options.limit { stop.cancel(); }
-                    if total == 1 || last.elapsed() >= FRAME_INTERVAL {
-                        publish(build(&mut collected, total, true, None));
+                    if collected.len() == 1 || last.elapsed() >= FRAME_INTERVAL {
+                        publish(build(&mut collected, true, display_error.clone()));
                         last = Instant::now();
                         dirty = false;
                     } else {
@@ -226,39 +243,68 @@ async fn search(
                 None => break,
             },
             _ = tokio::time::sleep(FRAME_INTERVAL.saturating_sub(last.elapsed())), if dirty => {
-                publish(build(&mut collected, total, true, None));
+                publish(build(&mut collected, true, display_error.clone()));
                 last = Instant::now();
                 dirty = false;
             }
         }
     }
-    let error = walker.await.ok().and_then(Result::err);
-    publish(build(&mut collected, total, false, error));
+    let error = walker.await.ok().and_then(Result::err).or(display_error);
+    publish(build(&mut collected, false, error));
 }
 
-fn collect(id: u64, hit: Hit) -> Collected {
-    let prefix = format!("{}:{}: ", hit.relative, hit.line);
-    let offset = prefix.len();
-    let mut text = prefix;
+fn collect(
+    id: u64,
+    hit: Hit,
+    format: Option<&DisplayFormat>,
+    display_error: &mut Option<String>,
+) -> Collected {
+    let location = Location {
+        line: u32::try_from(hit.line).unwrap_or(u32::MAX),
+        column: u32::try_from(hit.column).unwrap_or(u32::MAX),
+    };
+    let mut text = format!("{}:{}: ", hit.relative, hit.line);
+    let offset = text.len();
     text.push_str(&hit.content);
+    let label = format.and_then(
+        |format| match format(&hit.relative, location, &hit.content) {
+            Ok(label) => (label != text).then_some(label),
+            Err(error) => {
+                display_error.get_or_insert(error);
+                None
+            }
+        },
+    );
+    let mut ranges = hit.ranges;
+    // Hit ranges start in the shown content, not in the prefixed default text.
+    if let Some(label) = &label {
+        if let Some(overlap) = LabelOverlap::new(&hit.content, label) {
+            overlap.translate(&mut ranges);
+        } else {
+            ranges.clear();
+        }
+    } else {
+        for (start, end) in &mut ranges {
+            *start += offset;
+            *end += offset;
+        }
+    }
     Collected {
-        key: (hit.relative.clone(), hit.line),
-        candidate: Arc::new(Candidate {
-            id,
-            text,
-            value: hit.path.as_os_str().as_encoded_bytes().to_vec(),
-            size: None,
-            modified: None,
-            location: Some(Location {
-                line: u32::try_from(hit.line).unwrap_or(u32::MAX),
-                column: u32::try_from(hit.column).unwrap_or(u32::MAX),
+        key: (hit.relative, hit.line),
+        result: SearchMatch {
+            candidate: Arc::new(Candidate {
+                id,
+                text,
+                value: hit.path.as_os_str().as_encoded_bytes().to_vec(),
+                size: None,
+                modified: None,
+                location: Some(location),
             }),
-        }),
-        ranges: hit
-            .ranges
-            .into_iter()
-            .map(|(start, end)| (start + offset, end + offset))
-            .collect(),
+            label: label.map(Arc::new),
+            score: 0,
+            kind: MatchKind::Regex,
+            ranges,
+        },
     }
 }
 
@@ -461,8 +507,47 @@ mod tests {
         let hit = &snapshot.results[1];
         assert_eq!(hit.candidate.text, "a.txt:3: indented hello");
         let (start, end) = hit.ranges[0];
-        assert_eq!(&hit.candidate.text[start..end], "hello");
+        assert_eq!(&hit.display_text()[start..end], "hello");
         assert!(hit.candidate.value.ends_with(b"a.txt"));
+    }
+
+    #[tokio::test]
+    async fn formatted_grep_projects_highlights_from_shown_content() {
+        let root = tree();
+        let session = GrepSession::start_with_display(
+            GrepOptions {
+                root: root.path().to_path_buf(),
+                query: "hello".into(),
+                matcher: MatcherMode::Exact,
+                ..Default::default()
+            },
+            |path, location, text| {
+                if location.line == 3 {
+                    Ok(format!("{text} / {text}"))
+                } else if path == "a.txt" {
+                    Ok(format!(
+                        "→ {path} [{},{}] {text}",
+                        location.line, location.column
+                    ))
+                } else {
+                    Err("cannot format hit".into())
+                }
+            },
+        );
+        let snapshot = settle(&session, 0).await;
+        let hit = &snapshot.results[0];
+        assert_eq!(hit.candidate.text, "a.txt:1: hello world");
+        assert_eq!(hit.display_text(), "→ a.txt [1,1] hello world");
+        let (start, end) = hit.ranges[0];
+        assert_eq!(&hit.display_text()[start..end], "hello");
+        let ambiguous = &snapshot.results[1];
+        assert_eq!(ambiguous.display_text(), "indented hello / indented hello");
+        assert!(ambiguous.ranges.is_empty());
+        let fallback = &snapshot.results[2];
+        assert_eq!(fallback.display_text(), fallback.candidate.text);
+        let (start, end) = fallback.ranges[0];
+        assert_eq!(&fallback.display_text()[start..end], "Hello");
+        assert_eq!(snapshot.error.as_deref(), Some("cannot format hit"));
     }
 
     #[tokio::test]
@@ -487,7 +572,7 @@ mod tests {
         assert_eq!(snapshot.results.len(), 1);
         let hit = &snapshot.results[0];
         let (start, end) = hit.ranges[0];
-        assert!(hit.candidate.text[start..end].starts_with("議事"));
+        assert!(hit.display_text()[start..end].starts_with("議事"));
     }
 
     #[tokio::test]

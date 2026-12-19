@@ -131,6 +131,7 @@ pub enum Request {
 #[derive(Serialize)]
 pub struct Match<'a> {
     pub id: u64,
+    /// Presentation text; unchanged from the candidate text unless formatted.
     pub text: &'a str,
     pub value: Cow<'a, str>,
     pub score: u32,
@@ -217,12 +218,13 @@ impl<'a> SnapshotData<'a> {
                 _ => 0,
             };
             let remaining = MAX_FRAME_SIZE.saturating_sub(size + header_growth);
-            if result.candidate.text.len() + result.candidate.value.len() > remaining {
+            let text = result.display_text();
+            if text.len() + result.candidate.value.len() > remaining {
                 break;
             }
             let entry = Match {
                 id: result.candidate.id,
-                text: &result.candidate.text,
+                text,
                 value: String::from_utf8_lossy(&result.candidate.value),
                 score: result.score,
                 kind: &result.kind,
@@ -644,14 +646,18 @@ mod tests {
                 modified: None,
                 location,
             }),
+            label: None,
             score: 0,
             kind: MatchKind::Regex,
-            ranges: vec![(9, 12)],
+            ranges: vec![(8, 11)],
         }
     }
 
     #[tokio::test]
-    async fn snapshot_matches_carry_a_location_only_for_grep() {
+    async fn snapshot_matches_carry_display_text_and_a_location_only_for_grep() {
+        let mut grep = candidate(1, Some(Location { line: 3, column: 5 }));
+        grep.label = Some(Arc::new("→ hit".into()));
+        grep.ranges = vec![(4, 7)];
         let snapshot = Snapshot {
             revision: 1,
             history_revision: 0,
@@ -660,10 +666,7 @@ mod tests {
             matching: false,
             candidates: 2,
             matched: 2,
-            results: vec![
-                candidate(1, Some(Location { line: 3, column: 5 })),
-                candidate(2, None),
-            ],
+            results: vec![grep, candidate(2, None)],
             error: None,
         };
         let mut bytes = Vec::new();
@@ -674,17 +677,26 @@ mod tests {
         }
         #[derive(Deserialize)]
         struct WireSnapshot {
-            results: Vec<HashMap<String, serde::de::IgnoredAny>>,
+            results: Vec<WireMatch>,
+        }
+        #[derive(Deserialize)]
+        struct WireMatch {
+            text: String,
+            ranges: Vec<(usize, usize)>,
+            #[serde(flatten)]
+            fields: HashMap<String, serde::de::IgnoredAny>,
         }
         let wire: Wire = read_frame(&mut bytes.as_slice()).await.unwrap().unwrap();
-        let keys = |index: usize| {
-            let mut keys: Vec<_> = wire.snapshot.results[index].keys().cloned().collect();
-            keys.sort();
-            keys
-        };
-        assert!(keys(0).iter().any(|key| key == "line"));
-        assert!(keys(0).iter().any(|key| key == "column"));
-        assert!(!keys(1).iter().any(|key| key == "line" || key == "column"));
+        let grep = &wire.snapshot.results[0];
+        assert_eq!(grep.text, "→ hit");
+        assert_eq!(grep.ranges, [(4, 7)]);
+        assert!(grep.fields.contains_key("line"));
+        assert!(grep.fields.contains_key("column"));
+        assert!(!grep.fields.contains_key("label"));
+        let item = &wire.snapshot.results[1];
+        assert_eq!(item.text, "a.rs:3: hit");
+        assert!(!item.fields.contains_key("line"));
+        assert!(!item.fields.contains_key("column"));
     }
 
     #[tokio::test]
@@ -710,6 +722,7 @@ mod tests {
                             modified: None,
                             location: None,
                         }),
+                        label: None,
                         score: 0,
                         kind: MatchKind::All,
                         ranges: Vec::new(),

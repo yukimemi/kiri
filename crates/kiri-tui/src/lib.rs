@@ -783,7 +783,7 @@ fn display(text: &str) -> Cow<'_, str> {
 }
 
 fn match_spans<'a>(spans: &mut Vec<Span<'a>>, item: &'a SearchMatch, matched: Style) {
-    let text = &item.candidate.text;
+    let text = item.display_text();
     let mut offset = 0;
     for &(start, end) in &item.ranges {
         if start < offset
@@ -927,6 +927,7 @@ mod tests {
                 modified: None,
                 location: None,
             }),
+            label: None,
             score: 0,
             kind: kiri_core::MatchKind::All,
             ranges: Vec::new(),

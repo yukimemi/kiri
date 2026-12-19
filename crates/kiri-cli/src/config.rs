@@ -1,14 +1,19 @@
 use anyhow::{Context, Result, ensure};
 use kiri_core::{
-    CaseSensitivity, FilesOptions, GrepOptions, MatcherMode, SessionOptions, SortOrder,
+    CaseSensitivity, FilesOptions, GrepOptions, GrepSession, MatcherMode, ProviderEvent, Session,
+    SessionOptions, SortOrder, spawn_files,
 };
 use kiri_tui::{InputMode, ThemeConfig};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
-use teravars::{ConfigSource, Engine, discover_config_files, load_merged_sources, system_context};
+use teravars::{
+    ConfigSource, Engine, LoadOptions, discover_config_files, load_merged_sources_with,
+    system_context,
+};
 
 const DEFAULT_CONFIG: &str = include_str!("../defaults.toml");
 
@@ -18,12 +23,30 @@ pub struct Config {
     matcher: MatcherOptions,
     sorter: SorterOptions,
     pub max_results: usize,
-    pub files: FilesOptions,
+    files: FilesOptions,
     pub history: HistoryConfig,
     pub update: UpdateConfig,
     pub ui: UiConfig,
     #[serde(default)]
     pickers: HashMap<String, PickerOptions>,
+}
+
+type DisplayFormat = Arc<dyn Fn(&teravars::Context) -> Result<String, String> + Send + Sync>;
+
+fn compile_display_format(picker: &str, source: &str) -> Result<DisplayFormat> {
+    let name = format!("pickers.{picker}.display_format");
+    let mut engine = Engine::new();
+    engine
+        .tera_mut()
+        .add_raw_template(&name, source)
+        .with_context(|| format!("compiling {name}"))?;
+    let templates = std::mem::take(engine.tera_mut());
+    Ok(Arc::new(move |context| {
+        templates
+            .render(&name, context)
+            .with_context(|| format!("rendering {name}"))
+            .map_err(|error| format!("{error:#}"))
+    }))
 }
 
 #[derive(Clone, Deserialize)]
@@ -101,6 +124,9 @@ struct PickerOptions {
     matcher: Option<MatcherOverride>,
     sorter: Option<SorterOverride>,
     max_results: Option<usize>,
+    display_format: Option<String>,
+    #[serde(skip)]
+    display: Option<DisplayFormat>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -119,6 +145,61 @@ struct SorterOverride {
 }
 
 impl Config {
+    pub(crate) fn files_options(&self) -> FilesOptions {
+        self.files.clone()
+    }
+
+    pub(crate) fn start_files(
+        &self,
+        root: PathBuf,
+        files: FilesOptions,
+        search: SessionOptions,
+        display: bool,
+    ) -> Session {
+        let (session, input) = self.start_candidates(display.then_some("files"), search);
+        spawn_files(root, files, input);
+        session
+    }
+
+    pub(crate) fn start_candidates(
+        &self,
+        picker: Option<&str>,
+        search: SessionOptions,
+    ) -> (Session, tokio::sync::mpsc::Sender<ProviderEvent>) {
+        if let Some(picker) = picker
+            && let Some(format) = self.display(picker)
+        {
+            let field = match picker {
+                "files" | "git_files" => "path",
+                _ => "text",
+            };
+            let mut context = teravars::Context::new();
+            return Session::start_with_display(search, move |text| {
+                context.insert(field, text);
+                format(&context)
+            });
+        }
+        Session::start(search)
+    }
+
+    pub(crate) fn start_grep(&self, options: GrepOptions, display: bool) -> GrepSession {
+        let Some(format) = display.then(|| self.display("grep")).flatten() else {
+            return GrepSession::start(options);
+        };
+        GrepSession::start_with_display(options, move |path, location, text| {
+            let mut context = teravars::Context::new();
+            context.insert("path", path);
+            context.insert("line", &location.line);
+            context.insert("column", &location.column);
+            context.insert("text", text);
+            format(&context)
+        })
+    }
+
+    fn display(&self, picker: &str) -> Option<DisplayFormat> {
+        self.pickers.get(picker)?.display.clone()
+    }
+
     pub fn session_options(
         &self,
         picker: &str,
@@ -160,15 +241,15 @@ impl Config {
             query: session.query,
             matcher: session.matcher,
             case_sensitive: session.case_sensitive,
-            files: self.files.clone(),
+            files: self.files_options(),
             limit: session.limit.unwrap_or(self.max_results),
             ..Default::default()
         }
     }
 
-    fn validate(&self) -> Result<()> {
+    fn prepare(&mut self) -> Result<()> {
         validate_search_options(self.max_results, self.sorter.history_weight)?;
-        for (name, picker) in &self.pickers {
+        for (name, picker) in &mut self.pickers {
             validate_search_options(
                 picker.max_results.unwrap_or(self.max_results),
                 picker
@@ -178,6 +259,9 @@ impl Config {
                     .unwrap_or(self.sorter.history_weight),
             )
             .with_context(|| format!("invalid options for picker {name:?}"))?;
+            if let Some(source) = picker.display_format.take() {
+                picker.display = Some(compile_display_format(name, &source)?);
+            }
         }
         let half_life = self.history.half_life_days * 86_400_000.0;
         ensure!(
@@ -252,10 +336,20 @@ pub fn load(path: Option<&Path>) -> Result<Config> {
     };
     let sources = std::iter::once(ConfigSource::string("<kiri defaults>", DEFAULT_CONFIG))
         .chain(files.iter().map(|path| ConfigSource::path(path.as_path())));
-    let mut merged = load_merged_sources(sources, &mut Engine::new(), &system_context())
-        .context("cannot load kiri configuration")?;
+    let mut merged = load_merged_sources_with(
+        sources,
+        &mut Engine::new(),
+        &system_context(),
+        &LoadOptions::new()
+            .defer("path")
+            .defer("line")
+            .defer("column")
+            .defer("text")
+            .capture_bindings(true),
+    )
+    .context("cannot load kiri configuration")?;
     merged.config.remove("vars");
-    let config: Config = merged.config.try_into().with_context(|| {
+    let mut config: Config = merged.config.try_into().with_context(|| {
         let names = files
             .iter()
             .map(|path| path.display().to_string())
@@ -267,7 +361,7 @@ pub fn load(path: Option<&Path>) -> Result<Config> {
             names
         )
     })?;
-    config.validate().context("invalid kiri configuration")?;
+    config.prepare().context("invalid kiri configuration")?;
     Ok(config)
 }
 
@@ -313,8 +407,8 @@ empty_query_order = "modified"
 "#,
         )?;
         let config = load(Some(&path))?;
-        assert!(config.files.hidden);
-        assert!(config.files.respect_ignore);
+        assert!(config.files_options().hidden);
+        assert!(config.files_options().respect_ignore);
         let files = config.session_options("files", "abc".into(), None);
         assert!(files.sort.needs_metadata());
         assert!(files.empty_query_sort.needs_metadata());

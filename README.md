@@ -183,9 +183,45 @@ resume = true
 half_life_days = 7
 max_entries = 100000
 
+[pickers.files]
+display_format = '{{ path | path_file_name }}'
+
 [pickers.files.sorter]
 order = "recency:desc, alphabetical:asc"
+
+[pickers.grep]
+display_format = '{{ path | path_file_name }}:{{ line }}:{{ column }} — {{ text }}'
+
+[pickers.stdin]
+display_format = '› {{ text }}'
+
+[pickers.items]
+display_format = '› {{ text }}'
+
+[pickers.git_files]
+display_format = '{{ path | path_file_name }}'
 ```
+
+`display_format` is an optional teravars template for the label shown by each picker. Use `[pickers.files]`, not `[files]`, which controls file discovery. Leaving a template unset keeps that picker's original label:
+
+| Picker | Template variables | Default label |
+| --- | --- | --- |
+| `files` | `path` (relative to the search root) | Relative path |
+| `grep` | `path` (relative to the search root), `line`, `column` (both 1-based; column is in bytes), `text` (shown line content) | `path:line: text` |
+| `stdin` (terminal) | `text` (input record) | Input record |
+| `items` (editor) | `text` (supplied item text) | Item text |
+| `git_files` (editor) | `path` (relative to the Git worktree root) | Relative path |
+
+Templates change only presentation. Matching and sorting still use the original text; you can search for a directory even if the label shows only the file name. Selection, actions, previews, and CLI output still use the original candidate data. `--filter` does not render labels. Git files still uses `pickers.items` for search and sort settings, not for labels.
+
+Use candidate variables in `{{ ... }}` output expressions inside TOML strings. To use them in Tera control blocks, wrap the label template in `{% raw %}…{% endraw %}` so it runs only when rendering a candidate:
+
+```toml
+[pickers.items]
+display_format = '{% raw %}{% if text %}› {{ text }}{% else %}(empty){% endif %}{% endraw %}'
+```
+
+Prefer TOML literal strings (single quotes) to avoid an extra layer of escaping.
 
 Available sort keys: `score`, `recency`, `frequency`, `frecency`, `alphabetical`, `path`, `length`, `depth`, `modified`, `size`, `index`, `weighted`. History is shared between CLI and Neovim using a local SQLite database. Only confirmed file choices contribute to ranking. The latest interactive file/grep search is saved separately for resume; piped or custom item text is not recorded.
 
