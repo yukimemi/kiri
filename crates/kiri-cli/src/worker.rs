@@ -246,6 +246,7 @@ impl Worker {
                 if let Some(respect_ignore) = options.respect_ignore {
                     file_options.respect_ignore = respect_ignore;
                 }
+                file_options.directories = options.directories;
                 file_options.metadata |= metadata;
                 let session =
                     self.config

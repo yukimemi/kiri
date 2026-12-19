@@ -266,6 +266,7 @@ mod tests {
                 options: kiri_protocol::FileOptions {
                     hidden: Some(true),
                     respect_ignore: Some(false),
+                    ..Default::default()
                 },
             },
             query: "議事録".into(),

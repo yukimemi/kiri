@@ -61,6 +61,63 @@ async fn files_filter_matches_hidden_directory_text_and_prints_absolute_value() 
 }
 
 #[tokio::test]
+async fn files_dirs_only_emit_directories_and_respect_hidden_and_ignore_rules() -> Result<()> {
+    let work = tempfile::tempdir()?;
+    let config = work.path().join("kiri.toml");
+    write_config(&config, &[])?;
+    let root = work.path().join("root");
+    for name in ["nested/child", ".hidden", "excluded/child", ".git"] {
+        fs::create_dir_all(root.join(name))?;
+    }
+    fs::write(root.join(".ignore"), "excluded/\n")?;
+    fs::write(root.join("nested/report.txt"), "")?;
+    fs::write(root.join(".secret.txt"), "")?;
+
+    for (flags, names) in [
+        (&["--dirs"][..], &["nested", "nested/child"][..]),
+        (
+            &["--dirs", "--hidden"][..],
+            &[".hidden", "nested", "nested/child"][..],
+        ),
+        (
+            &["--hidden"][..],
+            &[".ignore", ".secret.txt", "nested/report.txt"][..],
+        ),
+    ] {
+        let output = kiri(&config)
+            .arg("files")
+            .arg(&root)
+            .args(flags)
+            .args(["--matcher", "exact", "--filter", "", "--print0"])
+            .output()
+            .await?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut actual: Vec<_> = output
+            .stdout
+            .strip_suffix(b"\0")
+            .unwrap()
+            .split(|&b| b == 0)
+            .collect();
+        let paths: Vec<_> = names
+            .iter()
+            .map(|name| root.join(name.replace('/', std::path::MAIN_SEPARATOR_STR)))
+            .collect();
+        let mut expected: Vec<_> = paths
+            .iter()
+            .map(|path| path.as_os_str().as_encoded_bytes())
+            .collect();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected, "{flags:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn files_filter_reports_invalid_display_template() -> Result<()> {
     let work = tempfile::tempdir()?;
     let config = work.path().join("kiri.toml");

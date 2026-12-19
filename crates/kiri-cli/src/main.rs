@@ -66,7 +66,15 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     /// Find files under a directory (default: current directory).
-    Files { root: Option<PathBuf> },
+    Files {
+        root: Option<PathBuf>,
+        /// Find directories instead of files.
+        #[arg(long)]
+        dirs: bool,
+        /// Include hidden entries.
+        #[arg(long)]
+        hidden: bool,
+    },
     /// Search file contents live under a directory (default: current directory).
     ///
     /// Prints `path:line:column:text` for each selected hit.
@@ -141,10 +149,14 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
             Some(root.map_or_else(std::env::current_dir, Ok)?),
             FileOptions::default(),
         ),
-        Some(Command::Files { root }) => (
+        Some(Command::Files { root, dirs, hidden }) => (
             "files",
             Some(root.map_or_else(std::env::current_dir, Ok)?),
-            FileOptions::default(),
+            FileOptions {
+                hidden: hidden.then_some(true),
+                directories: dirs,
+                ..Default::default()
+            },
         ),
         Some(Command::Resume) => {
             let state = history::load_resume(&config.history)
@@ -204,6 +216,7 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
         files_options.respect_ignore = respect_ignore;
     }
     if picker == "files" {
+        files_options.directories = file_overrides.directories;
         files_options.metadata |=
             options.sort.needs_metadata() || options.empty_query_sort.needs_metadata();
     }
@@ -225,7 +238,7 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
     };
     let ui = tui::Options {
         multi: args.multi,
-        previewable: root.is_some() && !args.no_preview,
+        previewable: root.is_some() && !files_options.directories && !args.no_preview,
         preview,
         selected,
         initial_mode: args.initial_mode.unwrap_or(config.ui.initial_mode),
@@ -371,6 +384,7 @@ fn new_resume(
     let file_options = FileOptions {
         hidden: Some(files.hidden),
         respect_ignore: Some(files.respect_ignore),
+        directories: files.directories,
     };
     Some(ResumeState {
         source: if picker == "grep" {

@@ -120,6 +120,7 @@ fn worker_saved_search_resumes_in_cli_and_survives_worker_restart() -> Result<()
                 options: FileOptions {
                     hidden: Some(true),
                     respect_ignore: Some(false),
+                    ..Default::default()
                 },
             },
             query: "needle".into(),
