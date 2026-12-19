@@ -10,10 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use teravars::{
-    ConfigSource, Engine, LoadOptions, discover_config_files, load_merged_sources_with,
-    system_context,
-};
+use teravars::{ConfigSource, Engine, discover_config_files, load_merged_sources, system_context};
 
 const DEFAULT_CONFIG: &str = include_str!("../defaults.toml");
 
@@ -336,18 +333,8 @@ pub fn load(path: Option<&Path>) -> Result<Config> {
     };
     let sources = std::iter::once(ConfigSource::string("<kiri defaults>", DEFAULT_CONFIG))
         .chain(files.iter().map(|path| ConfigSource::path(path.as_path())));
-    let mut merged = load_merged_sources_with(
-        sources,
-        &mut Engine::new(),
-        &system_context(),
-        &LoadOptions::new()
-            .defer("path")
-            .defer("line")
-            .defer("column")
-            .defer("text")
-            .capture_bindings(true),
-    )
-    .context("cannot load kiri configuration")?;
+    let mut merged = load_merged_sources(sources, &mut Engine::new(), &system_context())
+        .context("cannot load kiri configuration")?;
     merged.config.remove("vars");
     let mut config: Config = merged.config.try_into().with_context(|| {
         let names = files
@@ -369,6 +356,22 @@ pub fn load(path: Option<&Path>) -> Result<Config> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn candidate_names_remain_available_to_config_conditionals() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "{% if path is defined %}max_results = 50{% else %}max_results = 100{% endif %}\n",
+        )?;
+        let config = load(Some(&path))?;
+        assert_eq!(
+            config.session_options("files", String::new(), None).limit,
+            Some(100)
+        );
+        Ok(())
+    }
 
     #[test]
     fn includes_render_and_merge_into_picker_overrides() -> Result<()> {

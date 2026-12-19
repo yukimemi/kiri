@@ -184,22 +184,22 @@ half_life_days = 7
 max_entries = 100000
 
 [pickers.files]
-display_format = '{{ path | path_file_name }}'
+display_format = '{% raw %}{{ path | path_file_name }}{% endraw %}'
 
 [pickers.files.sorter]
 order = "recency:desc, alphabetical:asc"
 
 [pickers.grep]
-display_format = '{{ path | path_file_name }}:{{ line }}:{{ column }} — {{ text }}'
+display_format = '{% raw %}{{ path | path_file_name }}:{{ line }}:{{ column }} — {{ text }}{% endraw %}'
 
 [pickers.stdin]
-display_format = '› {{ text }}'
+display_format = '{% raw %}› {{ text }}{% endraw %}'
 
 [pickers.items]
-display_format = '› {{ text }}'
+display_format = '{% raw %}› {{ text }}{% endraw %}'
 
 [pickers.git_files]
-display_format = '{{ path | path_file_name }}'
+display_format = '{% raw %}{{ path | path_file_name }}{% endraw %}'
 ```
 
 `display_format` is an optional teravars template for the label shown by each picker. Use `[pickers.files]`, not `[files]`, which controls file discovery. Leaving a template unset keeps that picker's original label:
@@ -214,7 +214,7 @@ display_format = '{{ path | path_file_name }}'
 
 Templates change only presentation. Matching and sorting still use the original text; you can search for a directory even if the label shows only the file name. Selection, actions, previews, and CLI output still use the original candidate data. `--filter` does not render labels. Git files still uses `pickers.items` for search and sort settings, not for labels.
 
-Use candidate variables in `{{ ... }}` output expressions inside TOML strings. To use them in Tera control blocks, wrap the label template in `{% raw %}…{% endraw %}` so it runs only when rendering a candidate:
+Wrap expressions and control blocks that use candidate variables in `{% raw %}…{% endraw %}`. Inside that block, Tera runs when rendering a candidate rather than when loading the configuration. Outside it, configuration variables such as `vars` are available as usual:
 
 ```toml
 [pickers.items]

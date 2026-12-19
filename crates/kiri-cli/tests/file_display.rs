@@ -17,7 +17,7 @@ fn write_config(path: &Path, formats: &[(&str, &str)]) -> Result<()> {
     let mut config = String::from("[history]\nenabled = false\n[update]\nmode = 'off'\n");
     for (picker, format) in formats {
         config.push_str(&format!(
-            "[pickers.{picker}]\ndisplay_format = '''{format}'''\n"
+            "[pickers.{picker}]\ndisplay_format = '''{{% raw %}}{format}{{% endraw %}}'''\n"
         ));
     }
     fs::write(path, config)?;
@@ -168,7 +168,7 @@ async fn worker_items_match_original_text_and_return_the_opaque_action() -> Resu
         &config,
         &[(
             "items",
-            r#"{% raw %}{% if text == "source-only needle" %}visible item{% else %}other item{% endif %}{% endraw %}"#,
+            r#"{% if text == "source-only needle" %}visible item{% else %}other item{% endif %}"#,
         )],
     )?;
     let value = "{\"command\":\"開く\"}\0tail";
