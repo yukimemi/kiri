@@ -3,8 +3,8 @@
 //! into progressive snapshots (the same `Snapshot` frontends already render).
 
 use crate::{
-    Candidate, CaseSensitivity, FilesOptions, Location, MatchKind, MatcherMode, SearchMatch,
-    Snapshot, display::LabelOverlap, matcher::migemo_pattern,
+    Candidate, CaseSensitivity, FilesOptions, Location, MatchKind, MatcherMode, SearchDiagnostic,
+    SearchMatch, Snapshot, display::LabelOverlap, matcher::migemo_pattern,
 };
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, SearcherBuilder, sinks::Lossy};
@@ -233,7 +233,8 @@ async fn search(
                     ));
                     if collected.len() >= options.limit { stop.cancel(); }
                     if collected.len() == 1 || last.elapsed() >= FRAME_INTERVAL {
-                        publish(build(&mut collected, true, display_error.clone()));
+                        let error = display_error.clone().map(SearchDiagnostic::LabelRender);
+                        publish(build(&mut collected, true, error));
                         last = Instant::now();
                         dirty = false;
                     } else {
@@ -243,13 +244,19 @@ async fn search(
                 None => break,
             },
             _ = tokio::time::sleep(FRAME_INTERVAL.saturating_sub(last.elapsed())), if dirty => {
-                publish(build(&mut collected, true, display_error.clone()));
+                let error = display_error.clone().map(SearchDiagnostic::LabelRender);
+                publish(build(&mut collected, true, error));
                 last = Instant::now();
                 dirty = false;
             }
         }
     }
-    let error = walker.await.ok().and_then(Result::err).or(display_error);
+    let error = walker
+        .await
+        .ok()
+        .and_then(Result::err)
+        .map(SearchDiagnostic::SearchFailed)
+        .or_else(|| display_error.map(SearchDiagnostic::LabelRender));
     publish(build(&mut collected, false, error));
 }
 
@@ -547,7 +554,10 @@ mod tests {
         assert_eq!(fallback.display_text(), fallback.candidate.text);
         let (start, end) = fallback.ranges[0];
         assert_eq!(&fallback.display_text()[start..end], "Hello");
-        assert_eq!(snapshot.error.as_deref(), Some("cannot format hit"));
+        assert!(matches!(
+            &snapshot.error,
+            Some(SearchDiagnostic::LabelRender(error)) if error == "cannot format hit"
+        ));
     }
 
     #[tokio::test]
@@ -560,7 +570,11 @@ mod tests {
         assert_eq!(settle(&session, revision).await.matched, 2);
         let revision = session.set_query("[");
         let snapshot = settle(&session, revision).await;
-        assert!(snapshot.error.is_some() && snapshot.results.is_empty());
+        assert!(matches!(
+            &snapshot.error,
+            Some(SearchDiagnostic::SearchFailed(_))
+        ));
+        assert!(snapshot.results.is_empty());
     }
 
     #[tokio::test]

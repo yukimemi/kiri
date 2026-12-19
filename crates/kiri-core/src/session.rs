@@ -1,5 +1,5 @@
 use crate::{
-    Candidate, HistoryMap, SearchMatch, Snapshot,
+    Candidate, HistoryMap, SearchDiagnostic, SearchMatch, Snapshot,
     display::LabelOverlap,
     matcher::{CaseSensitivity, MatcherMode, MatcherState, Prepared, requires_migemo},
     provider::ProviderEvent,
@@ -466,9 +466,10 @@ impl Actor {
             results,
             error: self
                 .query_error
-                .clone()
-                .or_else(|| self.source_error.clone())
-                .or(display_error),
+                .as_ref()
+                .or(self.source_error.as_ref())
+                .map(|error| SearchDiagnostic::SearchFailed(error.clone()))
+                .or_else(|| display_error.map(SearchDiagnostic::LabelRender)),
         }));
         self.dirty = false;
         self.last_publish = Instant::now();
@@ -622,7 +623,10 @@ mod tests {
         assert_eq!(clipped.ranges, [(0, 4)]);
         assert!(snapshot.results[1].ranges.is_empty());
         assert_eq!(snapshot.results[2].ranges, [(1, 7)]);
-        assert_eq!(snapshot.error.as_deref(), Some("cannot format label"));
+        assert!(matches!(
+            &snapshot.error,
+            Some(SearchDiagnostic::LabelRender(error)) if error == "cannot format label"
+        ));
     }
 
     #[tokio::test]

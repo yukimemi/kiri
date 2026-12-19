@@ -198,7 +198,10 @@ impl<'a> SnapshotData<'a> {
         };
 
         let mut query = snapshot.query.as_str();
-        let mut error = snapshot.error.as_deref();
+        let mut error = snapshot
+            .error
+            .as_ref()
+            .map(kiri_core::SearchDiagnostic::message);
         let mut size = envelope_size(query, error)?;
         if size > MAX_FRAME_SIZE {
             // Each nonempty string can add up to four bytes to its empty header.
@@ -219,10 +222,11 @@ impl<'a> SnapshotData<'a> {
             };
             let remaining = MAX_FRAME_SIZE.saturating_sub(size + header_growth);
             let text = result.display_text();
-            if text.len() + result.candidate.value.len() > remaining {
+            let original = result.candidate.text.as_str();
+            if text.len().min(original.len()) + result.candidate.value.len() > remaining {
                 break;
             }
-            let entry = Match {
+            let mut entry = Match {
                 id: result.candidate.id,
                 text,
                 value: String::from_utf8_lossy(&result.candidate.value),
@@ -232,10 +236,27 @@ impl<'a> SnapshotData<'a> {
                 line: result.candidate.location.map(|location| location.line),
                 column: result.candidate.location.map(|location| location.column),
             };
-            size += header_growth + encoded_len(&entry)?;
-            if size > MAX_FRAME_SIZE {
-                break;
-            }
+            let fitting_size = |entry: &Match<'_>| -> Result<Option<usize>> {
+                if entry.text.len() + entry.value.len() > remaining {
+                    return Ok(None);
+                }
+                let len = encoded_len(entry)?;
+                Ok((len <= remaining).then_some(len))
+            };
+            let entry_size = match fitting_size(&entry)? {
+                Some(len) => len,
+                None if result.label.is_some() => {
+                    entry.text = original;
+                    // The ranges refer to the configured label, not the original text.
+                    entry.ranges = &[];
+                    let Some(len) = fitting_size(&entry)? else {
+                        break;
+                    };
+                    len
+                }
+                None => break,
+            };
+            size += header_growth + entry_size;
             results.push(entry);
         }
 
@@ -333,7 +354,8 @@ pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
     Ok(())
 }
 
-/// Write the longest ranked prefix that fits in one snapshot frame.
+/// Write the longest ranked prefix that fits in one snapshot frame, using
+/// original text when a configured label would prevent a result from fitting.
 pub async fn write_snapshot<W: AsyncWrite + Unpin>(
     writer: &mut W,
     session_id: u64,
@@ -697,6 +719,51 @@ mod tests {
         assert_eq!(item.text, "a.rs:3: hit");
         assert!(!item.fields.contains_key("line"));
         assert!(!item.fields.contains_key("column"));
+    }
+
+    #[tokio::test]
+    async fn oversized_configured_label_falls_back_without_hiding_results() {
+        let mut first = candidate(1, None);
+        first.label = Some(Arc::new("x".repeat(MAX_FRAME_SIZE)));
+        first.ranges = vec![(0, 1)];
+        let snapshot = Snapshot {
+            revision: 1,
+            history_revision: 0,
+            query: "x".into(),
+            discovering: false,
+            matching: false,
+            candidates: 2,
+            matched: 2,
+            results: vec![first, candidate(2, None)],
+            error: None,
+        };
+        let mut bytes = Vec::new();
+        write_snapshot(&mut bytes, 1, 1, &snapshot).await.unwrap();
+
+        #[derive(Deserialize)]
+        struct Wire {
+            snapshot: WireSnapshot,
+        }
+        #[derive(Deserialize)]
+        struct WireSnapshot {
+            results: Vec<WireMatch>,
+        }
+        #[derive(Deserialize)]
+        struct WireMatch {
+            id: u64,
+            text: String,
+            value: String,
+            ranges: Vec<(usize, usize)>,
+        }
+        let wire: Wire = read_frame(&mut bytes.as_slice()).await.unwrap().unwrap();
+        let [first, second] = wire.snapshot.results.as_slice() else {
+            panic!("expected both ranked results");
+        };
+        assert_eq!((first.id, second.id), (1, 2));
+        assert_eq!(first.text, "a.rs:3: hit");
+        assert_eq!(first.value, "/r/a.rs");
+        assert!(first.ranges.is_empty());
+        assert_eq!(second.ranges, [(8, 11)]);
     }
 
     #[tokio::test]

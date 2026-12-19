@@ -30,7 +30,7 @@ use crossterm::{
         enable_raw_mode,
     },
 };
-use kiri_core::{Candidate, SearchMatch, Snapshot};
+use kiri_core::{Candidate, SearchDiagnostic, SearchMatch, Snapshot};
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
@@ -590,10 +590,12 @@ impl Finder {
             selected,
             preview: self.pane.as_ref().map_or(Some(false), Pane::preference),
             accepted,
-            savable: self
-                .snapshot
-                .as_ref()
-                .is_none_or(|snapshot| snapshot.error.is_none()),
+            savable: !matches!(
+                self.snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.error.as_ref()),
+                Some(SearchDiagnostic::SearchFailed(_))
+            ),
         }
     }
 
@@ -725,7 +727,7 @@ impl Finder {
                 ""
             };
             let error = snapshot.error.as_ref().map_or(Cow::Borrowed(""), |error| {
-                Cow::Owned(format!(" · {}", display(error)))
+                Cow::Owned(format!(" · {}", display(error.message())))
             });
             format!(
                 "{} / {}{}{}",
@@ -1073,6 +1075,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn label_render_error_is_visible_without_preventing_resume() {
+        let (session, input) = kiri_core::Session::start_with_display(
+            kiri_core::SessionOptions {
+                query: "original".into(),
+                ..Default::default()
+            },
+            |_| Err("cannot format label".into()),
+        );
+        let mut snapshots = session.subscribe();
+        input
+            .send(kiri_core::ProviderEvent::Candidate(
+                kiri_core::CandidateInput::new("original label", b"path.txt".to_vec()),
+            ))
+            .await
+            .unwrap();
+        drop(input);
+        let snapshot = tokio::time::timeout(
+            Duration::from_secs(5),
+            snapshots.wait_for(|snapshot| !snapshot.discovering && !snapshot.matching),
+        )
+        .await
+        .expect("search did not settle")
+        .unwrap()
+        .clone();
+        let mut finder = Finder::new(snapshot, false, None, None, InputMode::Insert);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(64, 8)).unwrap();
+        terminal.draw(|frame| finder.draw(frame)).unwrap();
+        let row = |y| {
+            let buffer = terminal.backend().buffer();
+            (0..64).map(|x| buffer[(x, y)].symbol()).collect::<String>()
+        };
+        assert!(row(4).contains("original label"));
+        assert!(row(7).contains("cannot format label"));
+
+        let outcome = finder.outcome(None);
+        assert!(outcome.savable);
+        assert_eq!(outcome.query, "original");
+        assert_eq!(outcome.selected.unwrap().value, "path.txt");
+    }
+
+    #[tokio::test]
     async fn does_not_save_selection_from_the_previous_query() {
         let (session, _input) = kiri_core::Session::start(kiri_core::SessionOptions::default());
         let snapshot = Arc::new(Snapshot {
@@ -1220,7 +1263,7 @@ mod tests {
             candidates: 1,
             matched: 1,
             results: vec![hit],
-            error: Some("permission denied".into()),
+            error: Some(SearchDiagnostic::SearchFailed("permission denied".into())),
         });
         let mut finder = Finder::new(snapshot, false, None, None, InputMode::Insert);
         finder.theme = theme;

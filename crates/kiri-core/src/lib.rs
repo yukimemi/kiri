@@ -7,7 +7,7 @@ mod session;
 mod sorter;
 
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, fmt, sync::Arc};
 
 pub use grep::{GrepOptions, GrepSession};
 pub use matcher::{CaseSensitivity, MatcherMode};
@@ -99,6 +99,29 @@ impl SearchMatch {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum SearchDiagnostic {
+    /// The query or provider failed; the results may be missing or incomplete.
+    SearchFailed(String),
+    /// A result could not be formatted and uses its original label instead.
+    LabelRender(String),
+}
+
+impl SearchDiagnostic {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::SearchFailed(message) | Self::LabelRender(message) => message,
+        }
+    }
+}
+
+impl fmt::Display for SearchDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct Snapshot {
     pub revision: u64,
     pub history_revision: u64,
@@ -108,7 +131,7 @@ pub struct Snapshot {
     pub candidates: usize,
     pub matched: usize,
     pub results: Vec<SearchMatch>,
-    pub error: Option<String>,
+    pub error: Option<SearchDiagnostic>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
