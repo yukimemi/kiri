@@ -214,6 +214,8 @@ display_format = '{% raw %}{{ path | path_file_name }}{% endraw %}'
 
 Templates change only presentation. Matching and sorting still use the original text; you can search for a directory even if the label shows only the file name. Selection, actions, previews, and CLI output still use the original candidate data. `--filter` does not render labels. Git files still uses `pickers.items` for search and sort settings, not for labels.
 
+If a label cannot be rendered, the picker uses the original label without treating the search as failed. The editor worker also falls back to original labels when longer labels would otherwise push results out of a snapshot.
+
 Wrap expressions and control blocks that use candidate variables in `{% raw %}…{% endraw %}`. Inside that block, Tera runs when rendering a candidate rather than when loading the configuration. Outside it, configuration variables such as `vars` are available as usual:
 
 ```toml

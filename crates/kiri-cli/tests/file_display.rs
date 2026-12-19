@@ -280,6 +280,7 @@ struct Snapshot {
     matching: bool,
     results: Vec<Hit>,
     error: Option<String>,
+    warning: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -340,6 +341,11 @@ impl Worker {
     }
 
     async fn open_hit(&mut self, source: Source, query: &str) -> Result<Hit> {
+        self.open(source, query).await?;
+        self.settled_hit(0).await
+    }
+
+    async fn open(&mut self, source: Source, query: &str) -> Result<()> {
         self.send(Request::Open {
             request_id: 2,
             session_id: 1,
@@ -351,11 +357,18 @@ impl Worker {
                 ..Default::default()
             },
         })
-        .await?;
-        self.settled_hit(0).await
+        .await
     }
 
     async fn settled_hit(&mut self, expected_revision: u64) -> Result<Hit> {
+        let snapshot = self.settled_snapshot(expected_revision).await?;
+        assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+        assert!(snapshot.warning.is_none(), "{:?}", snapshot.warning);
+        assert_eq!(snapshot.results.len(), 1);
+        snapshot.results.into_iter().next().context("expected hit")
+    }
+
+    async fn settled_snapshot(&mut self, expected_revision: u64) -> Result<Snapshot> {
         timeout(Duration::from_secs(5), async {
             loop {
                 if let Reply::Snapshot { revision, snapshot } = self.read_reply().await?
@@ -363,9 +376,7 @@ impl Worker {
                     && !snapshot.discovering
                     && !snapshot.matching
                 {
-                    assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
-                    assert_eq!(snapshot.results.len(), 1);
-                    return snapshot.results.into_iter().next().context("expected hit");
+                    return Ok(snapshot);
                 }
             }
         })
@@ -381,6 +392,36 @@ impl Worker {
         );
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn worker_files_display_failure_keeps_snapshot_eligible_for_resume() -> Result<()> {
+    let work = tempfile::tempdir()?;
+    let config = work.path().join("kiri.toml");
+    write_config(&config, &[("files", "{{ missing }}")])?;
+    let root = work.path().join("root");
+    fs::create_dir(&root)?;
+    let file = root.join("report.txt");
+    fs::write(&file, "")?;
+
+    let mut worker = Worker::start(&config).await?;
+    worker.open(files_source(&root), "report").await?;
+    let snapshot = worker.settled_snapshot(0).await?;
+    assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+    assert!(
+        snapshot
+            .warning
+            .as_deref()
+            .is_some_and(|message| message.contains("missing")),
+        "{:?}",
+        snapshot.warning
+    );
+    let [hit] = snapshot.results.as_slice() else {
+        panic!("expected the selectable fallback result");
+    };
+    assert_eq!(hit.text, "report.txt");
+    assert_eq!(Path::new(&hit.value), file);
+    worker.shutdown(3).await
 }
 
 #[tokio::test]
