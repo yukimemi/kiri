@@ -1,6 +1,6 @@
 use crate::{
-    Candidate, HistoryMap, SearchMatch, Snapshot,
-    display::LabelOverlap,
+    Candidate, HistoryMap, SearchMatch, Snapshot, StyledLabel,
+    display::{DisplayLabel, LabelOverlap},
     matcher::{CaseSensitivity, MatcherMode, MatcherState, Prepared, requires_migemo},
     provider::ProviderEvent,
     sorter::{SortOrder, TopResults},
@@ -60,19 +60,16 @@ struct History {
     stats: Arc<HistoryMap>,
 }
 
-type DisplayFormat = Box<dyn FnMut(&str) -> Result<String, String> + Send>;
+type DisplayFormat = Box<dyn FnMut(&str) -> Result<StyledLabel, String> + Send>;
 
 struct Display {
     format: DisplayFormat,
     labels: HashMap<u64, Result<Label, String>>,
 }
 
-enum Label {
-    Original,
-    Formatted {
-        text: Arc<String>,
-        overlap: Option<LabelOverlap>,
-    },
+struct Label {
+    rendered: DisplayLabel,
+    overlap: Option<LabelOverlap>,
 }
 
 impl Display {
@@ -80,15 +77,12 @@ impl Display {
         self.labels
             .entry(candidate.id)
             .or_insert_with(|| {
-                let text = (self.format)(&candidate.text)?;
-                if text == candidate.text {
-                    return Ok(Label::Original);
-                }
-                let overlap = LabelOverlap::new(&candidate.text, &text);
-                Ok(Label::Formatted {
-                    text: Arc::new(text),
-                    overlap,
-                })
+                let rendered = DisplayLabel::new((self.format)(&candidate.text)?, &candidate.text);
+                let overlap = rendered
+                    .text
+                    .as_deref()
+                    .and_then(|text| LabelOverlap::new(&candidate.text, text));
+                Ok(Label { rendered, overlap })
             })
             .as_ref()
     }
@@ -112,7 +106,16 @@ impl Session {
     /// warning in the snapshot.
     pub fn start_with_display(
         options: SessionOptions,
-        format: impl FnMut(&str) -> Result<String, String> + Send + 'static,
+        mut format: impl FnMut(&str) -> Result<String, String> + Send + 'static,
+    ) -> (Self, mpsc::Sender<ProviderEvent>) {
+        Self::start_with_styled_display(options, move |text| format(text).map(StyledLabel::plain))
+    }
+
+    /// Like [`Self::start_with_display`], with styles on the displayed text.
+    /// Empty, invalid UTF-8 and overlapping spans are discarded.
+    pub fn start_with_styled_display(
+        options: SessionOptions,
+        format: impl FnMut(&str) -> Result<StyledLabel, String> + Send + 'static,
     ) -> (Self, mpsc::Sender<ProviderEvent>) {
         Self::start_inner(options, Some(Box::new(format)))
     }
@@ -423,31 +426,41 @@ impl Actor {
                 .sorted()
                 .into_iter()
                 .map(|ranked| {
-                    let (label, overlap) = match self
+                    let (label, label_styles, overlap) = match self
                         .display
                         .as_mut()
                         .map(|display| display.label(&ranked.candidate))
                     {
-                        Some(Ok(Label::Formatted { text, overlap })) => {
-                            (Some(text.clone()), overlap.as_ref())
-                        }
+                        Some(Ok(label)) => (
+                            label.rendered.text.clone(),
+                            label.rendered.styles.clone(),
+                            label.overlap.as_ref(),
+                        ),
                         Some(Err(error)) => {
                             display_error.get_or_insert_with(|| error.clone());
-                            (None, None)
+                            (None, None, None)
                         }
-                        None | Some(Ok(Label::Original)) => (None, None),
+                        None => (None, None, None),
                     };
                     let mut ranges = plan
-                        .filter(|_| label.is_none() || overlap.is_some())
+                        .filter(|_| label.is_none() || overlap.is_some() || label_styles.is_some())
                         .map_or_else(Vec::new, |plan| {
                             self.matcher.ranges(plan, &ranked.candidate.text)
                         });
                     if let Some(overlap) = overlap {
                         overlap.translate(&mut ranges);
+                    } else if let (Some(label), Some(styles)) = (&label, &label_styles) {
+                        ranges = LabelOverlap::translate_parts(
+                            &ranked.candidate.text,
+                            label,
+                            styles,
+                            &ranges,
+                        );
                     }
                     SearchMatch {
                         candidate: ranked.candidate.clone(),
                         label,
+                        label_styles,
                         score: ranked.info.score,
                         kind: ranked.info.kind,
                         ranges,
@@ -626,6 +639,63 @@ mod tests {
         assert_eq!(snapshot.results[2].ranges, [(1, 7)]);
         assert_eq!(snapshot.error.as_deref(), None);
         assert_eq!(snapshot.warning.as_deref(), Some("cannot format label"));
+    }
+
+    #[tokio::test]
+    async fn styles_survive_original_text_and_exclude_invalid_spans() {
+        use crate::{LabelSpan, LabelStyle};
+
+        let name = LabelSpan {
+            start: 0,
+            end: 2,
+            style: LabelStyle::Accent,
+        };
+        let suffix = LabelSpan {
+            start: 5,
+            end: 6,
+            style: LabelStyle::Muted,
+        };
+        let (session, input) = Session::start_with_styled_display(
+            SessionOptions {
+                matcher: MatcherMode::Exact,
+                query: "日".into(),
+                ..Default::default()
+            },
+            move |text| {
+                Ok(StyledLabel {
+                    text: text.to_owned(),
+                    styles: vec![
+                        suffix,
+                        LabelSpan {
+                            start: 0,
+                            end: 1,
+                            style: LabelStyle::Muted,
+                        },
+                        LabelSpan {
+                            start: 0,
+                            end: 5,
+                            style: LabelStyle::Muted,
+                        },
+                        LabelSpan {
+                            start: 2,
+                            end: 2,
+                            style: LabelStyle::Muted,
+                        },
+                        name,
+                    ],
+                })
+            },
+        );
+        let mut rx = session.subscribe();
+        send(&input, "é日a").await;
+        drop(input);
+
+        let snapshot = wait_for(&mut rx, |s| !s.discovering && !s.matching).await;
+        let result = &snapshot.results[0];
+        assert_eq!(result.display_text(), "é日a");
+        assert_eq!(result.display_styles(), [name, suffix]);
+        assert_eq!(result.ranges, [(2, 5)]);
+        assert_eq!(result.candidate.value, "é日a".as_bytes());
     }
 
     #[tokio::test]

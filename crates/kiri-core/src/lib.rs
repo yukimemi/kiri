@@ -78,12 +78,37 @@ pub enum MatchKind {
     Combined,
 }
 
+/// A presentation label with optional styles on half-open UTF-8 byte ranges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledLabel {
+    pub text: String,
+    pub styles: Vec<LabelSpan>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelSpan {
+    /// Start and end are byte offsets into the display text.
+    pub start: usize,
+    pub end: usize,
+    pub style: LabelStyle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelStyle {
+    Accent,
+    Muted,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchMatch {
     pub candidate: Arc<Candidate>,
     /// Optional presentation text; the candidate keeps its original text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<Arc<String>>,
+    /// Styles for the display text, independent of whether `label` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_styles: Option<Arc<Vec<LabelSpan>>>,
     pub score: u32,
     pub kind: MatchKind,
     /// Half-open UTF-8 byte ranges into [`Self::display_text`].
@@ -95,6 +120,11 @@ impl SearchMatch {
         self.label
             .as_deref()
             .map_or(self.candidate.text.as_str(), String::as_str)
+    }
+
+    /// Styles at sorted, nonoverlapping UTF-8 byte ranges in [`Self::display_text`].
+    pub fn display_styles(&self) -> &[LabelSpan] {
+        self.label_styles.as_deref().map_or(&[], Vec::as_slice)
     }
 }
 

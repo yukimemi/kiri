@@ -100,7 +100,7 @@ pub struct ThemeConfig {
     /// Status line, line numbers, unmarked boxes and other secondary text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub muted: Option<HexColor>,
-    /// Titles.
+    /// Titles and accent parts of result labels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blue: Option<HexColor>,
     /// The `[NORMAL]` tag.
@@ -277,6 +277,8 @@ impl Palette {
             selected,
             cursor: bold(self.pink),
             matched: bold(self.yellow),
+            label_accent: fg(self.blue),
+            label_muted: fg(self.muted),
             marked: bold(self.green),
             unmarked: fg(self.muted),
             status: fg(self.muted),

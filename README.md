@@ -202,15 +202,17 @@ display_format = '{% raw %}› {{ text }}{% endraw %}'
 display_format = '{% raw %}{{ path | path_file_name }}{% endraw %}'
 ```
 
-`display_format` is an optional teravars template for the label shown by each picker. Use `[pickers.files]`, not `[files]`, which controls file discovery. Leaving a template unset keeps that picker's original label:
+`display_format` overrides the label for each picker. Use `[pickers.files]`, not `[files]`, which controls file discovery:
 
 | Picker | Template variables | Default label |
 | --- | --- | --- |
-| `files` | `path` (relative to the search root) | Relative path |
+| `files` | `path` (relative to the search root) | Filename, then parent directory (emphasized and muted, respectively, in the terminal) |
 | `grep` | `path` (relative to the search root), `line`, `column` (both 1-based; column is in bytes), `text` (shown line content) | `path:line: text` |
 | `stdin` (terminal) | `text` (input record) | Input record |
 | `items` (editor) | `text` (supplied item text) | Item text |
 | `git_files` (editor) | `path` (relative to the Git worktree root) | Relative path |
+
+To restore the original plain relative path for `files`, set `display_format = '{% raw %}{{ path }}{% endraw %}'` under `[pickers.files]`.
 
 Templates change only presentation. Matching and sorting still use the original text; you can search for a directory even if the label shows only the file name. Selection, actions, previews, and CLI output still use the original candidate data. `--filter` does not render labels. Git files still uses `pickers.items` for search and sort settings, not for labels.
 
@@ -225,11 +227,51 @@ display_format = '{% raw %}{% if text %}› {{ text }}{% else %}(empty){% endif 
 
 Prefer TOML literal strings (single quotes) to avoid an extra layer of escaping.
 
+### Styled label parts
+
+Define named `display_parts` for any picker to style individual pieces of its
+label. Each part has its own `text` template and a theme style: `accent` to
+emphasize it or `muted` to make it less prominent. The terminal renders these
+styles; the current Neovim frontend shows the formatted text without them.
+
+```toml
+[pickers.files]
+display_format = '{% raw %}{{ parts.name }}  —  {{ parts.dir }}{% endraw %}'
+
+[pickers.files.display_parts.name]
+text = '{% raw %}{{ path | path_file_name }}{% endraw %}'
+style = "accent"
+
+[pickers.files.display_parts.dir]
+text = '{% raw %}{{ path | path_parent }}{% endraw %}'
+style = "muted"
+```
+
+`display_format` is required when defining `display_parts`. An override of the
+`files` format does not inherit any built-in parts. The format controls
+the order, repetitions, and separators; definition order does not matter.
+Unused parts are not rendered. Each part's `text` uses the same candidate
+variables as `display_format`, and can use Tera filters and control blocks.
+In the format, insert parts directly as `{{ parts.name }}` (including inside
+`if` or `for` blocks), not as filter inputs, assignments, or captured text.
+Use ASCII letters, digits, and underscores for part names, starting with a
+letter or underscore. Ordinary expressions or literal text alongside the
+parts are unstyled, even when they produce identical text.
+
+Match highlighting takes precedence over part colors. Styles do not insert
+ANSI escapes in labels and do not affect selection values or `--filter` output.
+The terminal honors `NO_COLOR` and the `plain` theme. Color-free
+`display_format` templates work without any part definitions.
+
 Available sort keys: `score`, `recency`, `frequency`, `frecency`, `alphabetical`, `path`, `length`, `depth`, `modified`, `size`, `index`, `weighted`. History is shared between CLI and Neovim using a local SQLite database. Only confirmed file choices contribute to ranking. The latest interactive file/grep search is saved separately for resume; piped or custom item text is not recorded.
 
 ## Development
 
-For Rust callers reading subscriptions, `kiri_core::Snapshot::error` remains `Option<String>` and reports search failures. Read `Snapshot::warning` separately for label-render failures. Code constructing snapshots or matches with struct literals must supply the new `Snapshot::warning` and `SearchMatch::label` fields; use `None` when no warning or formatted label is present.
+For Rust callers reading subscriptions, `kiri_core::Snapshot::error` reports
+search failures, and `Snapshot::warning` separately reports label-render
+failures. Use `SearchMatch::display_text()` and `display_styles()` to read a
+label and its styles. Code constructing a `SearchMatch` with a struct literal
+can set `label_styles: None` when the label is unstyled.
 
 ```sh
 cargo make check

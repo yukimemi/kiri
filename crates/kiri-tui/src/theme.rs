@@ -27,6 +27,10 @@ pub struct Theme {
     /// Characters that matched the query. On selected rows, a low-contrast
     /// RGB foreground on an RGB background is replaced and underlined.
     pub matched: Style,
+    /// An emphasized part of a configured result label.
+    pub label_accent: Style,
+    /// A secondary part of a configured result label.
+    pub label_muted: Style,
     /// `[x]` checkbox of a marked row (with `multi`).
     pub marked: Style,
     /// `[ ]` checkbox of an unmarked row (with `multi`).
@@ -56,6 +60,8 @@ impl Default for Theme {
             selected: Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
             cursor: bold(Color::Magenta),
             matched: bold(Color::Yellow),
+            label_accent: Style::default().fg(Color::Cyan),
+            label_muted: Style::default().fg(Color::DarkGray),
             marked: bold(Color::Green),
             unmarked: Style::default(),
             status: Style::default(),
@@ -69,20 +75,25 @@ impl Default for Theme {
 
 impl Theme {
     pub(super) fn selected_match(&self) -> Style {
-        let (Some(Color::Rgb(fr, fg, fb)), Some(Color::Rgb(br, bg, bb))) =
-            (self.matched.fg, self.matched.bg.or(self.selected.bg))
-        else {
-            return self.matched;
-        };
-        let foreground = relative_luminance(fr, fg, fb);
-        let background = relative_luminance(br, bg, bb);
-        // WCAG AA minimum for ordinary text.
-        if contrast_ratio(foreground, background) < 4.5 {
+        if let Some(background) = low_contrast_background(self.matched, self.selected) {
             self.matched
                 .fg(contrasting_text(background))
                 .add_modifier(Modifier::UNDERLINED)
         } else {
             self.matched
+        }
+    }
+
+    pub(super) fn selected_label(&self, style: Style) -> Style {
+        // A reversed foreground acts as a background, so keep one uniform
+        // selection surface. Also inherit the row foreground if the RGB
+        // label color would not be legible against the selection.
+        if self.selected.add_modifier.contains(Modifier::REVERSED)
+            || low_contrast_background(style, self.selected).is_some()
+        {
+            Style::default()
+        } else {
+            style
         }
     }
 
@@ -97,6 +108,8 @@ impl Theme {
             &mut self.selected,
             &mut self.cursor,
             &mut self.matched,
+            &mut self.label_accent,
+            &mut self.label_muted,
             &mut self.marked,
             &mut self.unmarked,
             &mut self.status,
@@ -131,6 +144,8 @@ impl Theme {
             matched: Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
+            label_accent: Style::default(),
+            label_muted: Style::default(),
             marked: Style::default(),
             unmarked: Style::default(),
             status: Style::default(),
@@ -140,6 +155,18 @@ impl Theme {
             error: Style::default().add_modifier(Modifier::BOLD),
         }
     }
+}
+
+fn low_contrast_background(style: Style, row: Style) -> Option<f64> {
+    let (Some(Color::Rgb(fr, fg, fb)), Some(Color::Rgb(br, bg, bb))) =
+        (style.fg, style.bg.or(row.bg))
+    else {
+        return None;
+    };
+    let foreground = relative_luminance(fr, fg, fb);
+    let background = relative_luminance(br, bg, bb);
+    // WCAG AA minimum for ordinary text.
+    (contrast_ratio(foreground, background) < 4.5).then_some(background)
 }
 
 pub(super) fn relative_luminance(r: u8, g: u8, b: u8) -> f64 {
