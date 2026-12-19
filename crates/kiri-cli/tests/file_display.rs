@@ -238,7 +238,11 @@ async fn worker_git_files_use_their_own_format_and_return_the_tracked_path() -> 
         )
         .await?;
     assert_eq!(hit.text, "tracked: src/report.txt");
-    assert_eq!(Path::new(&hit.value), root.join("src/report.txt"));
+    assert!(Path::new(&hit.value).is_absolute());
+    assert_eq!(
+        fs::canonicalize(&hit.value)?,
+        root.join("src/report.txt").canonicalize()?
+    );
     worker.shutdown(3).await
 }
 
