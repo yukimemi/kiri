@@ -30,7 +30,7 @@ use crossterm::{
         enable_raw_mode,
     },
 };
-use kiri_core::{Candidate, SearchMatch, Snapshot};
+use kiri_core::{Candidate, LabelStyle, SearchMatch, Snapshot};
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
@@ -669,6 +669,8 @@ impl Finder {
             self.offset = self
                 .offset
                 .min(snapshot.results.len().saturating_sub(self.page));
+            let labels = [theme.label_accent, theme.label_muted];
+            let selected_labels = labels.map(|style| theme.selected_label(style));
             let items = snapshot
                 .results
                 .iter()
@@ -695,7 +697,8 @@ impl Finder {
                     } else {
                         theme.matched
                     };
-                    match_spans(&mut spans, item, matched);
+                    let labels = if selected { selected_labels } else { labels };
+                    match_spans(&mut spans, item, matched, labels);
                     let style = if selected { theme.selected } else { theme.item };
                     ListItem::new(Line::from(spans)).style(style)
                 });
@@ -786,8 +789,51 @@ fn display(text: &str) -> Cow<'_, str> {
     )
 }
 
-fn match_spans<'a>(spans: &mut Vec<Span<'a>>, item: &'a SearchMatch, matched: Style) {
+fn match_spans<'a>(
+    spans: &mut Vec<Span<'a>>,
+    item: &'a SearchMatch,
+    matched: Style,
+    [accent, muted]: [Style; 2],
+) {
     let text = item.display_text();
+    let mut labels = item
+        .display_styles()
+        .iter()
+        .filter(|label| match label.style {
+            LabelStyle::Accent => accent != Style::default(),
+            LabelStyle::Muted => muted != Style::default(),
+        })
+        .peekable();
+    let mut push_unmatched = |spans: &mut Vec<Span<'a>>, mut offset: usize, end: usize| {
+        while offset < end
+            && let Some(label) = labels.peek()
+        {
+            if label.end <= offset {
+                labels.next();
+                continue;
+            }
+            if label.start >= end {
+                break;
+            }
+            if offset < label.start {
+                spans.push(Span::raw(display(&text[offset..label.start])));
+            }
+            let style = match label.style {
+                LabelStyle::Accent => accent,
+                LabelStyle::Muted => muted,
+            };
+            let stop = end.min(label.end);
+            spans.push(Span::styled(
+                display(&text[offset.max(label.start)..stop]),
+                style,
+            ));
+            offset = stop;
+        }
+        if offset < end {
+            spans.push(Span::raw(display(&text[offset..end])));
+        }
+    };
+
     let mut offset = 0;
     for &(start, end) in &item.ranges {
         if start < offset
@@ -797,11 +843,11 @@ fn match_spans<'a>(spans: &mut Vec<Span<'a>>, item: &'a SearchMatch, matched: St
         {
             continue;
         }
-        spans.push(Span::raw(display(&text[offset..start])));
+        push_unmatched(spans, offset, start);
         spans.push(Span::styled(display(&text[start..end]), matched));
         offset = end;
     }
-    spans.push(Span::raw(display(&text[offset..])));
+    push_unmatched(spans, offset, text.len());
 }
 
 /// Run a picker on a terminal using an existing search session.
@@ -932,6 +978,7 @@ mod tests {
                 location: None,
             }),
             label: None,
+            label_styles: None,
             score: 0,
             kind: kiri_core::MatchKind::All,
             ranges: Vec::new(),
@@ -991,6 +1038,104 @@ mod tests {
                     assert_eq!(buffer[(1, selected_y)].fg, Color::Magenta);
                 }
                 key(&mut finder, KeyCode::Down, KeyModifiers::NONE);
+            }
+        }
+    }
+
+    #[test]
+    fn label_styles_yield_to_matches_and_keep_selected_rows_legible() {
+        use kiri_core::LabelSpan;
+        use ratatui::{
+            backend::TestBackend,
+            style::{Color, Modifier},
+        };
+
+        let styled_result = |id| {
+            let mut hit = result(id);
+            hit.label = Some(Arc::new("éab\tc".into()));
+            hit.label_styles = Some(Arc::new(vec![
+                LabelSpan {
+                    start: 0,
+                    end: 3,
+                    style: LabelStyle::Accent,
+                },
+                LabelSpan {
+                    start: 3,
+                    end: 6,
+                    style: LabelStyle::Muted,
+                },
+            ]));
+            hit.ranges = vec![(2, 4)];
+            hit
+        };
+        let mut finder = Finder::new(
+            Arc::new(Snapshot {
+                revision: 0,
+                history_revision: 0,
+                query: "ab".into(),
+                discovering: false,
+                matching: false,
+                candidates: 2,
+                matched: 2,
+                results: vec![styled_result(1), styled_result(2)],
+                error: None,
+                warning: None,
+            }),
+            false,
+            None,
+            None,
+            InputMode::Insert,
+        );
+        let HexColor(r, g, b) = HexColor(0x31, 0x32, 0x44);
+        finder.theme = ThemeConfig {
+            preset: Some(ThemePreset::CatppuccinMocha),
+            muted: Some(HexColor(r, g, b)),
+            ..Default::default()
+        }
+        .theme()
+        .unwrap();
+        let accent = Color::Rgb(0x89, 0xb4, 0xfa);
+        let matched = Color::Rgb(0xf9, 0xe2, 0xaf);
+        let surface = Color::Rgb(r, g, b);
+        let mut terminal = Terminal::new(TestBackend::new(20, 8)).unwrap();
+        terminal.draw(|frame| finder.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        for y in [4, 5] {
+            let selected = y == 4;
+            let secondary = if selected {
+                Color::Rgb(255, 255, 255)
+            } else {
+                surface
+            };
+            for (offset, (symbol, foreground)) in [
+                ("é", accent),
+                ("a", matched),
+                ("b", matched),
+                ("⇥", secondary),
+                ("c", secondary),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let cell = &buffer[(3 + offset as u16, y)];
+                assert_eq!(cell.symbol(), symbol);
+                assert_eq!(cell.fg, foreground);
+                assert_eq!(cell.bg, if selected { surface } else { Color::Reset });
+            }
+        }
+
+        finder.theme.clear_colors();
+        terminal.draw(|frame| finder.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        for y in [4, 5] {
+            for x in 3..8 {
+                let cell = &buffer[(x, y)];
+                assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
+                assert_eq!(cell.modifier.contains(Modifier::REVERSED), y == 4);
+                assert_eq!(
+                    cell.modifier.contains(Modifier::BOLD),
+                    y == 4 || x == 4 || x == 5
+                );
             }
         }
     }

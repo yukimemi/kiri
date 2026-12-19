@@ -82,15 +82,135 @@ async fn files_filter_reports_invalid_display_template() -> Result<()> {
 }
 
 #[tokio::test]
+async fn invalid_display_parts_are_configuration_errors() -> Result<()> {
+    let work = tempfile::tempdir()?;
+    let config = work.path().join("kiri.toml");
+    for (format, style, expected) in [
+        (None, "accent", "display_parts requires"),
+        (
+            Some("{{ parts.missing }}"),
+            "accent",
+            "unknown display part",
+        ),
+        (Some("{{ parts.name | upper }}"), "accent", "direct"),
+        (Some(r#"{{ parts["name"] }}"#), "accent", "direct"),
+        (
+            Some("{% set hidden %}{{ parts.name }}{% endset %}"),
+            "accent",
+            "emitted directly",
+        ),
+        (Some("{{ parts.name }}"), "bright", "bright"),
+    ] {
+        let layout = format.map_or_else(String::new, |source| {
+            format!("[pickers.items]\ndisplay_format = '''{{% raw %}}{source}{{% endraw %}}'''\n")
+        });
+        fs::write(
+            &config,
+            format!(
+                "{layout}[pickers.items.display_parts.name]\ntext = 'file'\nstyle = '{style}'\n"
+            ),
+        )?;
+        let output = kiri(&config)
+            .arg("files")
+            .arg(work.path())
+            .args(["--filter", "", "--matcher", "exact"])
+            .output()
+            .await?;
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(expected), "{format:?}: {error}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_files_style_named_occurrences_without_changing_values_or_cli_output() -> Result<()>
+{
+    let work = tempfile::tempdir()?;
+    let config = work.path().join("kiri.toml");
+    fs::write(
+        &config,
+        r#"
+[history]
+enabled = false
+[update]
+mode = "off"
+[pickers.files]
+display_format = '''{% raw %}{{ "{{ parts.name }}" }} {{ path | path_file_name }} | {{ parts.dir }} — {% for n in [1, 2] %}{{ parts.name }}{% if not loop.last %} + {% endif %}{% endfor %}{% if not path %}{{ parts.unused }}{% endif %}{% endraw %}'''
+[pickers.files.display_parts.name]
+text = '{% raw %}{{ path | path_file_name }}{% endraw %}'
+style = "accent"
+[pickers.files.display_parts.dir]
+text = '{% raw %}{{ path | path_parent }}{% endraw %}'
+style = "muted"
+[pickers.files.display_parts.unused]
+text = '{% raw %}{{ missing }}{% endraw %}'
+style = "accent"
+"#,
+    )?;
+    let root = work.path().join("root");
+    let name = "資料.txt";
+    let folder = root.join(name);
+    fs::create_dir_all(&folder)?;
+    let file = folder.join(name);
+    fs::write(&file, "")?;
+
+    let mut worker = Worker::start(&config).await?;
+    let hit = worker.open_hit(files_source(&root), "料").await?;
+    assert_eq!(
+        hit.text,
+        "{{ parts.name }} 資料.txt | 資料.txt — 資料.txt + 資料.txt"
+    );
+    let muted = "{{ parts.name }} 資料.txt | ".len();
+    let first_accent = muted + "資料.txt — ".len();
+    let second_accent = first_accent + "資料.txt + ".len();
+    assert_eq!(
+        hit.styles,
+        [
+            WireStyle::new(muted, muted + name.len(), "muted"),
+            WireStyle::new(first_accent, first_accent + name.len(), "accent"),
+            WireStyle::new(second_accent, second_accent + name.len(), "accent"),
+        ]
+    );
+    assert_eq!(Path::new(&hit.value), file);
+    worker.shutdown(3).await?;
+
+    let output = kiri(&config)
+        .arg("files")
+        .arg(&root)
+        .args(["--matcher", "exact", "--filter", "料", "--print0"])
+        .output()
+        .await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout.strip_suffix(b"\0"),
+        Some(file.as_os_str().as_encoded_bytes())
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn grep_formats_the_worker_label_without_changing_location_or_cli_output() -> Result<()> {
     let work = tempfile::tempdir()?;
     let config = work.path().join("kiri.toml");
-    write_config(
+    fs::write(
         &config,
-        &[
-            ("files", NAME_FORMAT),
-            ("grep", "{{ text }} @ {{ path }} [{{ line }},{{ column }}]"),
-        ],
+        r#"
+[history]
+enabled = false
+[update]
+mode = "off"
+[pickers.grep]
+display_format = '{% raw %}{{ text }} @ {{ path }} [{{ parts.position }}]{% endraw %}'
+[pickers.grep.display_parts.position]
+text = '{% raw %}{{ line }},{{ column }}{% endraw %}'
+style = "muted"
+"#,
     )?;
     let root = work.path().join("root");
     let relative = Path::new("nested").join("report.txt");
@@ -100,9 +220,15 @@ async fn grep_formats_the_worker_label_without_changing_location_or_cli_output()
 
     let mut worker = Worker::start(&config).await?;
     let hit = worker.open_hit(grep_source(&root), "needle").await?;
+    let prefix = format!("é: needle @ {} [", relative.display());
+    assert_eq!(hit.text, format!("{prefix}2,7]"));
     assert_eq!(
-        hit.text,
-        format!("é: needle @ {} [2,7]", relative.display())
+        hit.styles,
+        [WireStyle::new(
+            prefix.len(),
+            prefix.len() + "2,7".len(),
+            "muted"
+        )]
     );
     assert_eq!((hit.line, hit.column), (Some(2), Some(7)));
     assert_eq!(Path::new(&hit.value), file.as_path());
@@ -293,8 +419,27 @@ struct Hit {
     text: String,
     value: String,
     ranges: Vec<(usize, usize)>,
+    #[serde(default)]
+    styles: Vec<WireStyle>,
     line: Option<u32>,
     column: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+struct WireStyle {
+    start: usize,
+    end: usize,
+    style: String,
+}
+
+impl WireStyle {
+    fn new(start: usize, end: usize, style: &str) -> Self {
+        Self {
+            start,
+            end,
+            style: style.into(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -445,16 +590,30 @@ async fn worker_files_display_remaps_highlights_and_preserves_preview_path() -> 
     let default_hit = default_worker
         .open_hit(files_source(&root), "parent-only")
         .await?;
-    assert_eq!(default_hit.text, relative.to_string_lossy());
-    assert_eq!(default_hit.ranges, [(0, "parent-only".len())]);
+    let filename = "資料.txt";
+    let dir_start = filename.len() + 2;
+    assert_eq!(default_hit.text, "資料.txt  parent-only");
+    assert_eq!(default_hit.ranges, [(dir_start, default_hit.text.len())]);
+    assert_eq!(default_hit.styles.len(), 2);
     assert_eq!(Path::new(&default_hit.value), file.as_path());
     default_worker.shutdown(3).await?;
+
+    write_config(&default_config, &[("files", "{{ path }}")])?;
+    let mut plain_worker = Worker::start(&default_config).await?;
+    let plain_hit = plain_worker
+        .open_hit(files_source(&root), "parent-only")
+        .await?;
+    assert_eq!(plain_hit.text, relative.to_string_lossy());
+    assert!(plain_hit.styles.is_empty());
+    assert_eq!(plain_hit.ranges, [(0, "parent-only".len())]);
+    plain_worker.shutdown(3).await?;
 
     let mut worker = Worker::start(&config).await?;
     let hit = worker.open_hit(files_source(&root), "parent-only").await?;
     assert_eq!(hit.text, "資料.txt");
     assert_eq!(Path::new(&hit.value), file.as_path());
     assert!(hit.ranges.is_empty());
+    assert!(hit.styles.is_empty());
 
     worker
         .send(Request::Query {

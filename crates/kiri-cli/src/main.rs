@@ -1,4 +1,5 @@
 mod config;
+mod display;
 mod git_files;
 mod history;
 mod update;

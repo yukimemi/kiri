@@ -4,7 +4,9 @@
 
 use crate::{
     Candidate, CaseSensitivity, FilesOptions, Location, MatchKind, MatcherMode, SearchMatch,
-    Snapshot, display::LabelOverlap, matcher::migemo_pattern,
+    Snapshot, StyledLabel,
+    display::{DisplayLabel, LabelOverlap},
+    matcher::migemo_pattern,
 };
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, SearcherBuilder, sinks::Lossy};
@@ -55,7 +57,7 @@ struct Query {
     text: String,
 }
 
-type DisplayFormat = dyn Fn(&str, Location, &str) -> Result<String, String> + Send + Sync;
+type DisplayFormat = dyn Fn(&str, Location, &str) -> Result<StyledLabel, String> + Send + Sync;
 
 pub struct GrepSession {
     query: watch::Sender<Query>,
@@ -74,6 +76,17 @@ impl GrepSession {
     pub fn start_with_display(
         options: GrepOptions,
         format: impl Fn(&str, Location, &str) -> Result<String, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_with_styled_display(options, move |path, location, text| {
+            format(path, location, text).map(StyledLabel::plain)
+        })
+    }
+
+    /// Like [`Self::start_with_display`], with styles on the displayed text.
+    /// Empty, invalid UTF-8 and overlapping spans are discarded.
+    pub fn start_with_styled_display(
+        options: GrepOptions,
+        format: impl Fn(&str, Location, &str) -> Result<StyledLabel, String> + Send + Sync + 'static,
     ) -> Self {
         Self::start_inner(options, Some(Arc::new(format)))
     }
@@ -268,18 +281,18 @@ fn collect(
     let mut text = format!("{}:{}: ", hit.relative, hit.line);
     let offset = text.len();
     text.push_str(&hit.content);
-    let label = format.and_then(
-        |format| match format(&hit.relative, location, &hit.content) {
-            Ok(label) => (label != text).then_some(label),
+    let label = format.map_or_else(DisplayLabel::default, |format| {
+        match format(&hit.relative, location, &hit.content) {
+            Ok(label) => DisplayLabel::new(label, &text),
             Err(error) => {
                 display_error.get_or_insert(error);
-                None
+                DisplayLabel::default()
             }
-        },
-    );
+        }
+    });
     let mut ranges = hit.ranges;
     // Hit ranges start in the shown content, not in the prefixed default text.
-    if let Some(label) = &label {
+    if let Some(label) = &label.text {
         if let Some(overlap) = LabelOverlap::new(&hit.content, label) {
             overlap.translate(&mut ranges);
         } else {
@@ -302,7 +315,8 @@ fn collect(
                 modified: None,
                 location: Some(location),
             }),
-            label: label.map(Arc::new),
+            label: label.text,
+            label_styles: label.styles,
             score: 0,
             kind: MatchKind::Regex,
             ranges,
@@ -551,6 +565,41 @@ mod tests {
         assert_eq!(&fallback.display_text()[start..end], "Hello");
         assert_eq!(snapshot.error.as_deref(), None);
         assert_eq!(snapshot.warning.as_deref(), Some("cannot format hit"));
+    }
+
+    #[tokio::test]
+    async fn styled_grep_preserves_styles_and_highlights_on_original_text() {
+        use crate::{LabelSpan, LabelStyle};
+
+        let root = tree();
+        let session = GrepSession::start_with_styled_display(
+            GrepOptions {
+                root: root.path().to_path_buf(),
+                query: "hello".into(),
+                matcher: MatcherMode::Exact,
+                ..Default::default()
+            },
+            |path, location, text| {
+                Ok(StyledLabel {
+                    text: format!("{path}:{}: {text}", location.line),
+                    styles: vec![LabelSpan {
+                        start: 0,
+                        end: path.len(),
+                        style: LabelStyle::Accent,
+                    }],
+                })
+            },
+        );
+        let snapshot = settle(&session, 0).await;
+        let hit = &snapshot.results[0];
+        assert_eq!(hit.display_text(), "a.txt:1: hello world");
+        let [span] = hit.display_styles() else {
+            panic!("expected one styled range");
+        };
+        assert_eq!(span.style, LabelStyle::Accent);
+        assert_eq!(&hit.display_text()[span.start..span.end], "a.txt");
+        let (start, end) = hit.ranges[0];
+        assert_eq!(&hit.display_text()[start..end], "hello");
     }
 
     #[tokio::test]

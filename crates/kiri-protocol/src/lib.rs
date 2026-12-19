@@ -2,7 +2,7 @@
 //! MessagePack map. Each frame is independent and limited to MAX_FRAME_SIZE.
 
 use anyhow::{Context, Result, ensure};
-use kiri_core::{CaseSensitivity, MatchKind, MatcherMode, Preview, Snapshot, SortOrder};
+use kiri_core::{CaseSensitivity, LabelSpan, MatchKind, MatcherMode, Preview, Snapshot, SortOrder};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{borrow::Cow, io::Write};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -138,6 +138,9 @@ pub struct Match<'a> {
     pub kind: &'a MatchKind,
     /// Half-open UTF-8 byte ranges in `text`.
     pub ranges: &'a [(usize, usize)],
+    /// Optional v2 extension; half-open UTF-8 byte ranges in `text`.
+    #[serde(skip_serializing_if = "<[LabelSpan]>::is_empty")]
+    pub styles: &'a [LabelSpan],
     /// 1-based line of the first hit (grep only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
@@ -183,7 +186,12 @@ fn encoded_len(message: &impl Serialize) -> Result<usize> {
 }
 
 impl<'a> SnapshotData<'a> {
-    fn bounded(snapshot: &'a Snapshot, session_id: u64, revision: u64) -> Result<Self> {
+    fn bounded(
+        snapshot: &'a Snapshot,
+        session_id: u64,
+        revision: u64,
+        limit: usize,
+    ) -> Result<Self> {
         let envelope_size = |query, error, warning| {
             encoded_len(&Event::Snapshot {
                 session_id,
@@ -205,9 +213,9 @@ impl<'a> SnapshotData<'a> {
         let mut error = snapshot.error.as_deref();
         let mut warning = snapshot.warning.as_deref();
         let mut size = envelope_size(query, error, None)?;
-        if size > MAX_FRAME_SIZE {
+        if size > limit {
             // Each nonempty string can add up to four bytes to its empty header.
-            let mut remaining = MAX_FRAME_SIZE - envelope_size("", error.map(|_| ""), None)? - 8;
+            let mut remaining = limit - envelope_size("", error.map(|_| ""), None)? - 8;
             query = &query[..query.floor_char_boundary(remaining)];
             remaining -= query.len();
             error = error.map(|error| &error[..error.floor_char_boundary(remaining)]);
@@ -225,7 +233,7 @@ impl<'a> SnapshotData<'a> {
                 16 | 65_536 => 2,
                 _ => 0,
             };
-            let remaining = MAX_FRAME_SIZE.saturating_sub(size + header_growth);
+            let remaining = limit.saturating_sub(size + header_growth);
             let text = result.display_text();
             let original = result.candidate.text.as_str();
             if text.len().min(original.len()) + result.candidate.value.len() > remaining {
@@ -238,6 +246,7 @@ impl<'a> SnapshotData<'a> {
                 score: result.score,
                 kind: &result.kind,
                 ranges: &result.ranges,
+                styles: result.display_styles(),
                 line: result.candidate.location.map(|location| location.line),
                 column: result.candidate.location.map(|location| location.column),
             };
@@ -249,19 +258,31 @@ impl<'a> SnapshotData<'a> {
                 Ok((len <= remaining).then_some(len))
             };
             let configured_size = fitting_size(&entry)?;
-            let entry_size = if result.label.is_some() {
+            let entry_size = if result.label.is_some() || !entry.styles.is_empty() {
                 let ranges = entry.ranges;
+                let styles = entry.styles;
                 entry.text = original;
-                // The ranges refer to the configured label, not the original text.
-                entry.ranges = &[];
+                // Match ranges can be retained when the styled text is
+                // already the original candidate text.
+                if result.label.is_some() {
+                    entry.ranges = &[];
+                }
+                entry.styles = &[];
                 match (configured_size, fitting_size(&entry)?) {
                     (Some(configured), Some(fallback)) if configured > fallback => {
-                        expansions.push((results.len(), configured - fallback, text, ranges));
+                        expansions.push((
+                            results.len(),
+                            configured - fallback,
+                            text,
+                            ranges,
+                            styles,
+                        ));
                         fallback
                     }
                     (Some(configured), _) => {
                         entry.text = text;
                         entry.ranges = ranges;
+                        entry.styles = styles;
                         configured
                     }
                     (None, Some(fallback)) => fallback,
@@ -276,17 +297,18 @@ impl<'a> SnapshotData<'a> {
             results.push(entry);
         }
 
-        for (index, extra, text, ranges) in expansions {
-            if extra <= MAX_FRAME_SIZE - size {
+        for (index, extra, text, ranges, styles) in expansions {
+            if extra <= limit - size {
                 results[index].text = text;
                 results[index].ranges = ranges;
+                results[index].styles = styles;
                 size += extra;
             }
         }
 
         if warning.is_some() {
             let extra = envelope_size(query, error, warning)? - envelope_size(query, error, None)?;
-            if extra > MAX_FRAME_SIZE - size {
+            if extra > limit - size {
                 warning = None;
             }
         }
@@ -399,7 +421,7 @@ pub async fn write_snapshot<W: AsyncWrite + Unpin>(
         &Event::Snapshot {
             session_id,
             revision,
-            snapshot: SnapshotData::bounded(snapshot, session_id, revision)?,
+            snapshot: SnapshotData::bounded(snapshot, session_id, revision, MAX_FRAME_SIZE)?,
         },
     )
     .await
@@ -408,7 +430,7 @@ pub async fn write_snapshot<W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiri_core::{Candidate, Location, SearchMatch};
+    use kiri_core::{Candidate, LabelStyle, Location, SearchMatch};
     use std::{collections::HashMap, sync::Arc};
 
     #[tokio::test]
@@ -701,6 +723,7 @@ mod tests {
                 location,
             }),
             label: None,
+            label_styles: None,
             score: 0,
             kind: MatchKind::Regex,
             ranges: vec![(8, 11)],
@@ -711,6 +734,18 @@ mod tests {
     async fn snapshot_matches_carry_display_text_and_a_location_only_for_grep() {
         let mut grep = candidate(1, Some(Location { line: 3, column: 5 }));
         grep.label = Some(Arc::new("→ hit".into()));
+        grep.label_styles = Some(Arc::new(vec![
+            LabelSpan {
+                start: 0,
+                end: 3,
+                style: LabelStyle::Accent,
+            },
+            LabelSpan {
+                start: 4,
+                end: 7,
+                style: LabelStyle::Muted,
+            },
+        ]));
         grep.ranges = vec![(4, 7)];
         let snapshot = Snapshot {
             revision: 1,
@@ -738,20 +773,95 @@ mod tests {
         struct WireMatch {
             text: String,
             ranges: Vec<(usize, usize)>,
+            styles: Option<Vec<WireStyle>>,
             #[serde(flatten)]
             fields: HashMap<String, serde::de::IgnoredAny>,
+        }
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct WireStyle {
+            start: usize,
+            end: usize,
+            style: String,
         }
         let wire: Wire = read_frame(&mut bytes.as_slice()).await.unwrap().unwrap();
         let grep = &wire.snapshot.results[0];
         assert_eq!(grep.text, "→ hit");
         assert_eq!(grep.ranges, [(4, 7)]);
+        assert_eq!(
+            grep.styles.as_deref().unwrap(),
+            [
+                WireStyle {
+                    start: 0,
+                    end: 3,
+                    style: "accent".into(),
+                },
+                WireStyle {
+                    start: 4,
+                    end: 7,
+                    style: "muted".into(),
+                },
+            ],
+        );
         assert!(grep.fields.contains_key("line"));
         assert!(grep.fields.contains_key("column"));
         assert!(!grep.fields.contains_key("label"));
         let item = &wire.snapshot.results[1];
         assert_eq!(item.text, "a.rs:3: hit");
+        assert!(item.styles.is_none());
         assert!(!item.fields.contains_key("line"));
         assert!(!item.fields.contains_key("column"));
+    }
+
+    #[test]
+    fn styled_label_fits_at_the_frame_boundary_and_falls_back_one_byte_below_it() {
+        let mut first = candidate(1, None);
+        first.label_styles = Some(Arc::new(vec![LabelSpan {
+            start: 0,
+            end: 3,
+            style: LabelStyle::Accent,
+        }]));
+        let mut snapshot = Snapshot {
+            revision: 1,
+            history_revision: 0,
+            query: "hit".into(),
+            discovering: false,
+            matching: false,
+            candidates: 2,
+            matched: 2,
+            results: vec![first, candidate(2, None)],
+            error: None,
+            warning: None,
+        };
+        for (label, ranges) in [
+            (Some(Arc::new("→ a.rs:3: hit".into())), vec![(12, 15)]),
+            (None, vec![(8, 11)]),
+        ] {
+            let has_label = label.is_some();
+            snapshot.results[0].label = label;
+            snapshot.results[0].ranges = ranges;
+            let event = |limit| Event::Snapshot {
+                session_id: 1,
+                revision: 1,
+                snapshot: SnapshotData::bounded(&snapshot, 1, 1, limit).unwrap(),
+            };
+            let exact = rmp_serde::to_vec_named(&event(MAX_FRAME_SIZE))
+                .unwrap()
+                .len();
+            assert_eq!(rmp_serde::to_vec_named(&event(exact)).unwrap().len(), exact);
+
+            let bounded = event(exact - 1);
+            assert!(rmp_serde::to_vec_named(&bounded).unwrap().len() < exact);
+            let Event::Snapshot { snapshot, .. } = bounded else {
+                unreachable!();
+            };
+            let [first, second] = snapshot.results.as_slice() else {
+                panic!("style metadata should not displace a ranked result");
+            };
+            assert_eq!((first.id, second.id), (1, 2));
+            assert_eq!(first.text, "a.rs:3: hit");
+            assert!(first.styles.is_empty());
+            assert_eq!(first.ranges, if has_label { &[][..] } else { &[(8, 11)] });
+        }
     }
 
     #[tokio::test]
@@ -833,6 +943,7 @@ mod tests {
                             location: None,
                         }),
                         label: None,
+                        label_styles: None,
                         score: 0,
                         kind: MatchKind::All,
                         ranges: Vec::new(),

@@ -8,9 +8,10 @@ use serde::Deserialize;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 use teravars::{ConfigSource, Engine, discover_config_files, load_merged_sources, system_context};
+
+use crate::display::{self, DisplayFormat, DisplayPart};
 
 const DEFAULT_CONFIG: &str = include_str!("../defaults.toml");
 
@@ -26,24 +27,6 @@ pub struct Config {
     pub ui: UiConfig,
     #[serde(default)]
     pickers: HashMap<String, PickerOptions>,
-}
-
-type DisplayFormat = Arc<dyn Fn(&teravars::Context) -> Result<String, String> + Send + Sync>;
-
-fn compile_display_format(picker: &str, source: &str) -> Result<DisplayFormat> {
-    let name = format!("pickers.{picker}.display_format");
-    let mut engine = Engine::new();
-    engine
-        .tera_mut()
-        .add_raw_template(&name, source)
-        .with_context(|| format!("compiling {name}"))?;
-    let templates = std::mem::take(engine.tera_mut());
-    Ok(Arc::new(move |context| {
-        templates
-            .render(&name, context)
-            .with_context(|| format!("rendering {name}"))
-            .map_err(|error| format!("{error:#}"))
-    }))
 }
 
 #[derive(Clone, Deserialize)]
@@ -122,6 +105,7 @@ struct PickerOptions {
     sorter: Option<SorterOverride>,
     max_results: Option<usize>,
     display_format: Option<String>,
+    display_parts: Option<HashMap<String, DisplayPart>>,
     #[serde(skip)]
     display: Option<DisplayFormat>,
 }
@@ -171,7 +155,7 @@ impl Config {
                 _ => "text",
             };
             let mut context = teravars::Context::new();
-            return Session::start_with_display(search, move |text| {
+            return Session::start_with_styled_display(search, move |text| {
                 context.insert(field, text);
                 format(&context)
             });
@@ -183,7 +167,7 @@ impl Config {
         let Some(format) = display.then(|| self.display("grep")).flatten() else {
             return GrepSession::start(options);
         };
-        GrepSession::start_with_display(options, move |path, location, text| {
+        GrepSession::start_with_styled_display(options, move |path, location, text| {
             let mut context = teravars::Context::new();
             context.insert("path", path);
             context.insert("line", &location.line);
@@ -256,8 +240,16 @@ impl Config {
                     .unwrap_or(self.sorter.history_weight),
             )
             .with_context(|| format!("invalid options for picker {name:?}"))?;
+            ensure!(
+                picker.display_parts.is_none() || picker.display_format.is_some(),
+                "pickers.{name}.display_parts requires pickers.{name}.display_format"
+            );
             if let Some(source) = picker.display_format.take() {
-                picker.display = Some(compile_display_format(name, &source)?);
+                picker.display = Some(display::compile(
+                    name,
+                    &source,
+                    picker.display_parts.take(),
+                )?);
             }
         }
         let half_life = self.history.half_life_days * 86_400_000.0;
