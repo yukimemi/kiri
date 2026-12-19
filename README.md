@@ -183,13 +183,53 @@ resume = true
 half_life_days = 7
 max_entries = 100000
 
+[pickers.files]
+display_format = '{% raw %}{{ path | path_file_name }}{% endraw %}'
+
 [pickers.files.sorter]
 order = "recency:desc, alphabetical:asc"
+
+[pickers.grep]
+display_format = '{% raw %}{{ path | path_file_name }}:{{ line }}:{{ column }} — {{ text }}{% endraw %}'
+
+[pickers.stdin]
+display_format = '{% raw %}› {{ text }}{% endraw %}'
+
+[pickers.items]
+display_format = '{% raw %}› {{ text }}{% endraw %}'
+
+[pickers.git_files]
+display_format = '{% raw %}{{ path | path_file_name }}{% endraw %}'
 ```
+
+`display_format` is an optional teravars template for the label shown by each picker. Use `[pickers.files]`, not `[files]`, which controls file discovery. Leaving a template unset keeps that picker's original label:
+
+| Picker | Template variables | Default label |
+| --- | --- | --- |
+| `files` | `path` (relative to the search root) | Relative path |
+| `grep` | `path` (relative to the search root), `line`, `column` (both 1-based; column is in bytes), `text` (shown line content) | `path:line: text` |
+| `stdin` (terminal) | `text` (input record) | Input record |
+| `items` (editor) | `text` (supplied item text) | Item text |
+| `git_files` (editor) | `path` (relative to the Git worktree root) | Relative path |
+
+Templates change only presentation. Matching and sorting still use the original text; you can search for a directory even if the label shows only the file name. Selection, actions, previews, and CLI output still use the original candidate data. `--filter` does not render labels. Git files still uses `pickers.items` for search and sort settings, not for labels.
+
+If a label cannot be rendered, the picker uses the original label without treating the search as failed. The editor worker also falls back to original labels when longer labels would otherwise push results out of a snapshot.
+
+Wrap expressions and control blocks that use candidate variables in `{% raw %}…{% endraw %}`. Inside that block, Tera runs when rendering a candidate rather than when loading the configuration. Outside it, configuration variables such as `vars` are available as usual:
+
+```toml
+[pickers.items]
+display_format = '{% raw %}{% if text %}› {{ text }}{% else %}(empty){% endif %}{% endraw %}'
+```
+
+Prefer TOML literal strings (single quotes) to avoid an extra layer of escaping.
 
 Available sort keys: `score`, `recency`, `frequency`, `frecency`, `alphabetical`, `path`, `length`, `depth`, `modified`, `size`, `index`, `weighted`. History is shared between CLI and Neovim using a local SQLite database. Only confirmed file choices contribute to ranking. The latest interactive file/grep search is saved separately for resume; piped or custom item text is not recorded.
 
 ## Development
+
+For Rust callers reading subscriptions, `kiri_core::Snapshot::error` remains `Option<String>` and reports search failures. Read `Snapshot::warning` separately for label-render failures. Code constructing snapshots or matches with struct literals must supply the new `Snapshot::warning` and `SearchMatch::label` fields; use `None` when no warning or formatted label is present.
 
 ```sh
 cargo make check

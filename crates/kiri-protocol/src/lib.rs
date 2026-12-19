@@ -131,6 +131,7 @@ pub enum Request {
 #[derive(Serialize)]
 pub struct Match<'a> {
     pub id: u64,
+    /// Presentation text; unchanged from the candidate text unless formatted.
     pub text: &'a str,
     pub value: Cow<'a, str>,
     pub score: u32,
@@ -154,6 +155,9 @@ pub struct SnapshotData<'a> {
     pub matched: usize,
     pub results: Vec<Match<'a>>,
     pub error: Option<&'a str>,
+    /// Optional v2 extension; label failures do not invalidate the search.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<&'a str>,
 }
 
 fn encoded_len(message: &impl Serialize) -> Result<usize> {
@@ -180,7 +184,7 @@ fn encoded_len(message: &impl Serialize) -> Result<usize> {
 
 impl<'a> SnapshotData<'a> {
     fn bounded(snapshot: &'a Snapshot, session_id: u64, revision: u64) -> Result<Self> {
-        let envelope_size = |query, error| {
+        let envelope_size = |query, error, warning| {
             encoded_len(&Event::Snapshot {
                 session_id,
                 revision,
@@ -192,23 +196,28 @@ impl<'a> SnapshotData<'a> {
                     matched: snapshot.matched,
                     results: Vec::new(),
                     error,
+                    warning,
                 },
             })
         };
 
         let mut query = snapshot.query.as_str();
         let mut error = snapshot.error.as_deref();
-        let mut size = envelope_size(query, error)?;
+        let mut warning = snapshot.warning.as_deref();
+        let mut size = envelope_size(query, error, None)?;
         if size > MAX_FRAME_SIZE {
             // Each nonempty string can add up to four bytes to its empty header.
-            let mut remaining = MAX_FRAME_SIZE - envelope_size("", error.map(|_| ""))? - 8;
+            let mut remaining = MAX_FRAME_SIZE - envelope_size("", error.map(|_| ""), None)? - 8;
             query = &query[..query.floor_char_boundary(remaining)];
             remaining -= query.len();
             error = error.map(|error| &error[..error.floor_char_boundary(remaining)]);
-            size = envelope_size(query, error)?;
+            size = envelope_size(query, error, None)?;
         }
 
         let mut results = Vec::new();
+        // Reserve the ranked prefix using the smaller representation of each
+        // entry before spending any remaining bytes on larger configured labels.
+        let mut expansions = Vec::new();
         for result in &snapshot.results {
             let count = results.len() + 1;
             // The envelope already includes the one-byte empty array header.
@@ -217,12 +226,14 @@ impl<'a> SnapshotData<'a> {
                 _ => 0,
             };
             let remaining = MAX_FRAME_SIZE.saturating_sub(size + header_growth);
-            if result.candidate.text.len() + result.candidate.value.len() > remaining {
+            let text = result.display_text();
+            let original = result.candidate.text.as_str();
+            if text.len().min(original.len()) + result.candidate.value.len() > remaining {
                 break;
             }
-            let entry = Match {
+            let mut entry = Match {
                 id: result.candidate.id,
-                text: &result.candidate.text,
+                text,
                 value: String::from_utf8_lossy(&result.candidate.value),
                 score: result.score,
                 kind: &result.kind,
@@ -230,11 +241,54 @@ impl<'a> SnapshotData<'a> {
                 line: result.candidate.location.map(|location| location.line),
                 column: result.candidate.location.map(|location| location.column),
             };
-            size += header_growth + encoded_len(&entry)?;
-            if size > MAX_FRAME_SIZE {
+            let fitting_size = |entry: &Match<'_>| -> Result<Option<usize>> {
+                if entry.text.len() + entry.value.len() > remaining {
+                    return Ok(None);
+                }
+                let len = encoded_len(entry)?;
+                Ok((len <= remaining).then_some(len))
+            };
+            let configured_size = fitting_size(&entry)?;
+            let entry_size = if result.label.is_some() {
+                let ranges = entry.ranges;
+                entry.text = original;
+                // The ranges refer to the configured label, not the original text.
+                entry.ranges = &[];
+                match (configured_size, fitting_size(&entry)?) {
+                    (Some(configured), Some(fallback)) if configured > fallback => {
+                        expansions.push((results.len(), configured - fallback, text, ranges));
+                        fallback
+                    }
+                    (Some(configured), _) => {
+                        entry.text = text;
+                        entry.ranges = ranges;
+                        configured
+                    }
+                    (None, Some(fallback)) => fallback,
+                    (None, None) => break,
+                }
+            } else if let Some(len) = configured_size {
+                len
+            } else {
                 break;
-            }
+            };
+            size += header_growth + entry_size;
             results.push(entry);
+        }
+
+        for (index, extra, text, ranges) in expansions {
+            if extra <= MAX_FRAME_SIZE - size {
+                results[index].text = text;
+                results[index].ranges = ranges;
+                size += extra;
+            }
+        }
+
+        if warning.is_some() {
+            let extra = envelope_size(query, error, warning)? - envelope_size(query, error, None)?;
+            if extra > MAX_FRAME_SIZE - size {
+                warning = None;
+            }
         }
 
         Ok(Self {
@@ -245,6 +299,7 @@ impl<'a> SnapshotData<'a> {
             matched: snapshot.matched,
             results,
             error,
+            warning,
         })
     }
 }
@@ -331,7 +386,8 @@ pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
     Ok(())
 }
 
-/// Write the longest ranked prefix that fits in one snapshot frame.
+/// Write the longest ranked prefix that fits in one snapshot frame, using
+/// original text when a configured label would prevent a result from fitting.
 pub async fn write_snapshot<W: AsyncWrite + Unpin>(
     writer: &mut W,
     session_id: u64,
@@ -644,14 +700,18 @@ mod tests {
                 modified: None,
                 location,
             }),
+            label: None,
             score: 0,
             kind: MatchKind::Regex,
-            ranges: vec![(9, 12)],
+            ranges: vec![(8, 11)],
         }
     }
 
     #[tokio::test]
-    async fn snapshot_matches_carry_a_location_only_for_grep() {
+    async fn snapshot_matches_carry_display_text_and_a_location_only_for_grep() {
+        let mut grep = candidate(1, Some(Location { line: 3, column: 5 }));
+        grep.label = Some(Arc::new("→ hit".into()));
+        grep.ranges = vec![(4, 7)];
         let snapshot = Snapshot {
             revision: 1,
             history_revision: 0,
@@ -660,11 +720,9 @@ mod tests {
             matching: false,
             candidates: 2,
             matched: 2,
-            results: vec![
-                candidate(1, Some(Location { line: 3, column: 5 })),
-                candidate(2, None),
-            ],
+            results: vec![grep, candidate(2, None)],
             error: None,
+            warning: None,
         };
         let mut bytes = Vec::new();
         write_snapshot(&mut bytes, 1, 1, &snapshot).await.unwrap();
@@ -674,17 +732,81 @@ mod tests {
         }
         #[derive(Deserialize)]
         struct WireSnapshot {
-            results: Vec<HashMap<String, serde::de::IgnoredAny>>,
+            results: Vec<WireMatch>,
+        }
+        #[derive(Deserialize)]
+        struct WireMatch {
+            text: String,
+            ranges: Vec<(usize, usize)>,
+            #[serde(flatten)]
+            fields: HashMap<String, serde::de::IgnoredAny>,
         }
         let wire: Wire = read_frame(&mut bytes.as_slice()).await.unwrap().unwrap();
-        let keys = |index: usize| {
-            let mut keys: Vec<_> = wire.snapshot.results[index].keys().cloned().collect();
-            keys.sort();
-            keys
-        };
-        assert!(keys(0).iter().any(|key| key == "line"));
-        assert!(keys(0).iter().any(|key| key == "column"));
-        assert!(!keys(1).iter().any(|key| key == "line" || key == "column"));
+        let grep = &wire.snapshot.results[0];
+        assert_eq!(grep.text, "→ hit");
+        assert_eq!(grep.ranges, [(4, 7)]);
+        assert!(grep.fields.contains_key("line"));
+        assert!(grep.fields.contains_key("column"));
+        assert!(!grep.fields.contains_key("label"));
+        let item = &wire.snapshot.results[1];
+        assert_eq!(item.text, "a.rs:3: hit");
+        assert!(!item.fields.contains_key("line"));
+        assert!(!item.fields.contains_key("column"));
+    }
+
+    #[tokio::test]
+    async fn expanded_configured_label_falls_back_without_hiding_results() {
+        #[derive(Deserialize)]
+        struct Wire {
+            snapshot: WireSnapshot,
+        }
+        #[derive(Deserialize)]
+        struct WireSnapshot {
+            results: Vec<WireMatch>,
+        }
+        #[derive(Deserialize)]
+        struct WireMatch {
+            id: u64,
+            text: String,
+            value: String,
+            ranges: Vec<(usize, usize)>,
+        }
+        for label_len in [MAX_FRAME_SIZE, MAX_FRAME_SIZE - 1024] {
+            let mut first = candidate(1, None);
+            first.label = Some(Arc::new("x".repeat(label_len)));
+            first.ranges = vec![(0, 1)];
+            let mut second = candidate(2, None);
+            let second_value = "b".repeat(2048);
+            Arc::get_mut(&mut second.candidate).unwrap().value = second_value.as_bytes().to_vec();
+            second.label = Some(Arc::new("› a.rs:3: hit".into()));
+            second.ranges = vec![(12, 15)];
+            let snapshot = Snapshot {
+                revision: 1,
+                history_revision: 0,
+                query: "x".into(),
+                discovering: false,
+                matching: false,
+                candidates: 2,
+                matched: 2,
+                results: vec![first, second],
+                error: None,
+                warning: None,
+            };
+            let mut bytes = Vec::new();
+            write_snapshot(&mut bytes, 1, 1, &snapshot).await.unwrap();
+
+            let wire: Wire = read_frame(&mut bytes.as_slice()).await.unwrap().unwrap();
+            let [first, second] = wire.snapshot.results.as_slice() else {
+                panic!("expected both ranked results with a {label_len}-byte label");
+            };
+            assert_eq!((first.id, second.id), (1, 2));
+            assert_eq!(first.text, "a.rs:3: hit");
+            assert_eq!(first.value, "/r/a.rs");
+            assert!(first.ranges.is_empty());
+            assert_eq!(second.text, "› a.rs:3: hit");
+            assert_eq!(second.value, second_value);
+            assert_eq!(second.ranges, [(12, 15)]);
+        }
     }
 
     #[tokio::test]
@@ -710,6 +832,7 @@ mod tests {
                             modified: None,
                             location: None,
                         }),
+                        label: None,
                         score: 0,
                         kind: MatchKind::All,
                         ranges: Vec::new(),
@@ -717,6 +840,7 @@ mod tests {
                 })
                 .collect(),
             error: None,
+            warning: None,
         };
         let mut bytes = Vec::new();
         write_snapshot(&mut bytes, 1, 1, &snapshot).await.unwrap();
@@ -759,6 +883,7 @@ mod tests {
             matched: 100_000,
             results: vec![first, candidate(17, None), oversized, candidate(4, None)],
             error: None,
+            warning: None,
         };
         let mut bytes = Vec::new();
         write_snapshot(&mut bytes, u64::MAX, u64::MAX, &snapshot)

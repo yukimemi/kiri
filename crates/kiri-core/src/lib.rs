@@ -1,3 +1,4 @@
+mod display;
 mod grep;
 mod matcher;
 mod preview;
@@ -80,10 +81,21 @@ pub enum MatchKind {
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchMatch {
     pub candidate: Arc<Candidate>,
+    /// Optional presentation text; the candidate keeps its original text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<Arc<String>>,
     pub score: u32,
     pub kind: MatchKind,
-    /// Half-open UTF-8 byte ranges into candidate.text.
+    /// Half-open UTF-8 byte ranges into [`Self::display_text`].
     pub ranges: Vec<(usize, usize)>,
+}
+
+impl SearchMatch {
+    pub fn display_text(&self) -> &str {
+        self.label
+            .as_deref()
+            .map_or(self.candidate.text.as_str(), String::as_str)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -96,7 +108,11 @@ pub struct Snapshot {
     pub candidates: usize,
     pub matched: usize,
     pub results: Vec<SearchMatch>,
+    /// The query or provider failed; the results may be missing or incomplete.
     pub error: Option<String>,
+    /// A result could not be formatted and uses its original label instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]

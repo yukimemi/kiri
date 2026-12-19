@@ -14,8 +14,8 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use kiri_core::{
-    Candidate, CandidateInput, FilesOptions, GrepOptions, GrepSession, MatcherMode, ProviderEvent,
-    Session, SessionOptions, Snapshot, SortOrder, spawn_files,
+    Candidate, CandidateInput, FilesOptions, GrepOptions, MatcherMode, ProviderEvent,
+    SessionOptions, Snapshot, SortOrder,
 };
 use kiri_protocol::{FileOptions, ResumeState, SearchOptions, Source};
 use kiri_tui::{self as tui, HistoryReceiver, InputMode, Search, value_path};
@@ -195,7 +195,7 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
         ),
     };
     let options = resolve_options(&config, picker, query, &args, saved_options, filtering);
-    let mut files_options = config.files.clone();
+    let mut files_options = config.files_options();
     if let Some(hidden) = file_overrides.hidden {
         files_options.hidden = hidden;
     }
@@ -241,21 +241,25 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
         ..Default::default()
     };
     let result = if picker == "grep" {
-        let session = GrepSession::start(GrepOptions {
-            root: root.as_ref().expect("grep root").clone(),
-            query: options.query,
-            matcher: options.matcher,
-            case_sensitive: options.case_sensitive,
-            files: files_options,
-            limit: options.limit.unwrap_or(usize::MAX),
-            ..Default::default()
-        });
+        let session = config.start_grep(
+            GrepOptions {
+                root: root.as_ref().expect("grep root").clone(),
+                query: options.query,
+                matcher: options.matcher,
+                case_sensitive: options.case_sensitive,
+                files: files_options,
+                limit: options.limit.unwrap_or(usize::MAX),
+                ..Default::default()
+            },
+            !filtering,
+        );
         search_outcome(session, history, filtering, ui).await?
     } else {
-        let (session, input) = Session::start(options);
-        if let Some(root) = &root {
-            spawn_files(root.clone(), files_options, input);
+        let session = if let Some(root) = &root {
+            config.start_files(root.clone(), files_options, options, !filtering)
         } else {
+            let (session, input) =
+                config.start_candidates((!filtering).then_some("stdin"), options);
             // A blocking read can outlive the session, especially with a named pipe.
             // A dedicated thread must not keep Tokio runtime shutdown waiting.
             let read0 = args.read0;
@@ -263,7 +267,8 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
                 .name("kiri-stdin".into())
                 .spawn(move || read_stdin(io::stdin().lock(), read0, input))
                 .context("starting stdin reader")?;
-        }
+            session
+        };
         search_outcome(session, history, filtering, ui).await?
     };
     let grep_root = if picker == "grep" {
@@ -431,7 +436,7 @@ fn print_candidates<'a>(
 }
 
 /// `<absolute path>:<line>:<column>:<content>`, where content is the hit text after
-/// the `<relative path>:<line>: ` prefix that grep candidates display.
+/// the `<relative path>:<line>: ` prefix in the original grep candidate text.
 fn grep_record(root: &Path, hit: &Candidate) -> Option<Vec<u8>> {
     let location = hit.location?;
     let path = value_path(&hit.value);

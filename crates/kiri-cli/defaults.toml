@@ -36,6 +36,10 @@ mode = "notify"
 # Live grep stops after this many matching lines.
 max_results = 1000
 
+# Display labels are optional; the default is the original candidate text.
+# [pickers.files]
+# display_format = '{% raw %}{{ path | path_file_name }}{% endraw %}'
+
 # Override search options for an individual picker, for example:
 # [pickers.files.sorter]
 # empty_query_order = "path"

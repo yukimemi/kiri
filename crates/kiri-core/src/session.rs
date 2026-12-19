@@ -1,11 +1,13 @@
 use crate::{
     Candidate, HistoryMap, SearchMatch, Snapshot,
+    display::LabelOverlap,
     matcher::{CaseSensitivity, MatcherMode, MatcherState, Prepared, requires_migemo},
     provider::ProviderEvent,
     sorter::{SortOrder, TopResults},
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -58,6 +60,40 @@ struct History {
     stats: Arc<HistoryMap>,
 }
 
+type DisplayFormat = Box<dyn FnMut(&str) -> Result<String, String> + Send>;
+
+struct Display {
+    format: DisplayFormat,
+    labels: HashMap<u64, Result<Label, String>>,
+}
+
+enum Label {
+    Original,
+    Formatted {
+        text: Arc<String>,
+        overlap: Option<LabelOverlap>,
+    },
+}
+
+impl Display {
+    fn label(&mut self, candidate: &Candidate) -> Result<&Label, &String> {
+        self.labels
+            .entry(candidate.id)
+            .or_insert_with(|| {
+                let text = (self.format)(&candidate.text)?;
+                if text == candidate.text {
+                    return Ok(Label::Original);
+                }
+                let overlap = LabelOverlap::new(&candidate.text, &text);
+                Ok(Label::Formatted {
+                    text: Arc::new(text),
+                    overlap,
+                })
+            })
+            .as_ref()
+    }
+}
+
 pub struct Session {
     query: watch::Sender<Query>,
     history: watch::Sender<History>,
@@ -68,6 +104,23 @@ impl Session {
     /// Start a search in the current Tokio runtime. Dropping the input sender
     /// signals discovery completion; dropping the session cancels all work.
     pub fn start(options: SessionOptions) -> (Self, mpsc::Sender<ProviderEvent>) {
+        Self::start_inner(options, None)
+    }
+
+    /// Format labels when publishing results, leaving matching, ranking and
+    /// candidates unchanged. On failure, use the original label and report a
+    /// warning in the snapshot.
+    pub fn start_with_display(
+        options: SessionOptions,
+        format: impl FnMut(&str) -> Result<String, String> + Send + 'static,
+    ) -> (Self, mpsc::Sender<ProviderEvent>) {
+        Self::start_inner(options, Some(Box::new(format)))
+    }
+
+    fn start_inner(
+        options: SessionOptions,
+        format: Option<DisplayFormat>,
+    ) -> (Self, mpsc::Sender<ProviderEvent>) {
         let initial_query = Query {
             revision: 0,
             text: options.query.clone(),
@@ -89,6 +142,7 @@ impl Session {
             matched: 0,
             results: Vec::new(),
             error: None,
+            warning: None,
         }));
         let cancel = CancellationToken::new();
         let actor_cancel = cancel.clone();
@@ -102,6 +156,7 @@ impl Session {
                     initial_history,
                     compile_tx,
                     snapshot_tx,
+                    format,
                 );
                 actor
                     .run(query_rx, history_rx, input_rx, compile_rx, actor_cancel)
@@ -191,6 +246,7 @@ struct Actor {
     query: Query,
     history: History,
     candidates: Vec<Arc<Candidate>>,
+    display: Option<Display>,
     source_closed: bool,
     source_error: Option<String>,
     query_error: Option<String>,
@@ -213,6 +269,7 @@ impl Actor {
         history: History,
         compiler: Option<CompileRequest>,
         snapshots: watch::Sender<Arc<Snapshot>>,
+        format: Option<DisplayFormat>,
     ) -> Self {
         let top = TopResults::new(options.limit, options.sort.clone(), options.history_weight);
         let mut actor = Self {
@@ -220,6 +277,10 @@ impl Actor {
             query: query.clone(),
             history,
             candidates: Vec::new(),
+            display: format.map(|format| Display {
+                format,
+                labels: HashMap::new(),
+            }),
             source_closed: false,
             source_error: None,
             query_error: None,
@@ -352,6 +413,8 @@ impl Actor {
         if !settled && !useful && self.last_publish.elapsed() < FRAME_INTERVAL {
             return;
         }
+        let mut display_error = None;
+        let plan = self.options.limit.and(self.plan.as_deref());
         // An unlimited noninteractive filter needs only the final ordered results.
         let results = if self.options.limit.is_none() && !settled {
             Vec::new()
@@ -359,17 +422,36 @@ impl Actor {
             self.top
                 .sorted()
                 .into_iter()
-                .map(|ranked| SearchMatch {
-                    candidate: ranked.candidate.clone(),
-                    score: ranked.info.score,
-                    kind: ranked.info.kind,
-                    ranges: if self.options.limit.is_some() {
-                        self.plan.as_ref().map_or_else(Vec::new, |plan| {
+                .map(|ranked| {
+                    let (label, overlap) = match self
+                        .display
+                        .as_mut()
+                        .map(|display| display.label(&ranked.candidate))
+                    {
+                        Some(Ok(Label::Formatted { text, overlap })) => {
+                            (Some(text.clone()), overlap.as_ref())
+                        }
+                        Some(Err(error)) => {
+                            display_error.get_or_insert_with(|| error.clone());
+                            (None, None)
+                        }
+                        None | Some(Ok(Label::Original)) => (None, None),
+                    };
+                    let mut ranges = plan
+                        .filter(|_| label.is_none() || overlap.is_some())
+                        .map_or_else(Vec::new, |plan| {
                             self.matcher.ranges(plan, &ranked.candidate.text)
-                        })
-                    } else {
-                        Vec::new()
-                    },
+                        });
+                    if let Some(overlap) = overlap {
+                        overlap.translate(&mut ranges);
+                    }
+                    SearchMatch {
+                        candidate: ranked.candidate.clone(),
+                        label,
+                        score: ranked.info.score,
+                        kind: ranked.info.kind,
+                        ranges,
+                    }
                 })
                 .collect::<Vec<_>>()
         };
@@ -385,8 +467,10 @@ impl Actor {
             results,
             error: self
                 .query_error
-                .clone()
-                .or_else(|| self.source_error.clone()),
+                .as_ref()
+                .or(self.source_error.as_ref())
+                .cloned(),
+            warning: display_error,
         }));
         self.dirty = false;
         self.last_publish = Instant::now();
@@ -481,7 +565,7 @@ mod tests {
         snapshot
             .results
             .iter()
-            .map(|hit| hit.candidate.text.as_str())
+            .map(SearchMatch::display_text)
             .collect()
     }
 
@@ -506,6 +590,60 @@ mod tests {
         assert_eq!(names(&final_state), ["a----", "ba"]);
         assert_eq!(final_state.matched, 4);
     }
+    #[tokio::test]
+    async fn labels_preserve_original_text_and_only_project_unambiguous_ranges() {
+        let (session, input) = Session::start_with_display(
+            SessionOptions {
+                matcher: MatcherMode::Exact,
+                query: "é/日".into(),
+                sort: "alphabetical".parse().unwrap(),
+                ..Default::default()
+            },
+            |text| {
+                if text.starts_with('a') {
+                    Ok(text[text.find('/').unwrap()..].to_owned())
+                } else if text.starts_with('b') {
+                    Ok(format!("{text} {text}"))
+                } else {
+                    Err("cannot format label".into())
+                }
+            },
+        );
+        let mut rx = session.subscribe();
+        send(&input, "aé/日.md").await;
+        send(&input, "bé/日.md").await;
+        send(&input, "cé/日.md").await;
+        drop(input);
+        let snapshot = wait_for(&mut rx, |s| !s.discovering && !s.matching).await;
+        assert_eq!(
+            names(&snapshot),
+            ["/日.md", "bé/日.md bé/日.md", "cé/日.md"]
+        );
+        let clipped = &snapshot.results[0];
+        assert_eq!(clipped.candidate.text, "aé/日.md");
+        assert_eq!(clipped.ranges, [(0, 4)]);
+        assert!(snapshot.results[1].ranges.is_empty());
+        assert_eq!(snapshot.results[2].ranges, [(1, 7)]);
+        assert_eq!(snapshot.error.as_deref(), None);
+        assert_eq!(snapshot.warning.as_deref(), Some("cannot format label"));
+    }
+
+    #[tokio::test]
+    async fn provider_errors_remain_readable_as_optional_string_slices() {
+        let (session, input) = Session::start(SessionOptions::default());
+        let mut rx = session.subscribe();
+        input
+            .send(ProviderEvent::Error("discovery failed".into()))
+            .await
+            .unwrap();
+        drop(input);
+
+        let snapshot = wait_for(&mut rx, |s| !s.discovering && !s.matching).await;
+        let error: Option<&str> = snapshot.error.as_deref();
+        assert_eq!(error, Some("discovery failed"));
+        assert_eq!(snapshot.warning.as_deref(), None);
+    }
+
     #[tokio::test]
     async fn changing_query_reuses_candidates_and_rejects_stale_results() {
         let (session, input) = Session::start(SessionOptions {

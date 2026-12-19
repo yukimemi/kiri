@@ -724,12 +724,16 @@ impl Finder {
             } else {
                 ""
             };
-            let error = snapshot.error.as_ref().map_or(Cow::Borrowed(""), |error| {
-                Cow::Owned(format!(" · {}", display(error)))
-            });
+            let diagnostic = snapshot
+                .error
+                .as_deref()
+                .or(snapshot.warning.as_deref())
+                .map_or(Cow::Borrowed(""), |message| {
+                    Cow::Owned(format!(" · {}", display(message)))
+                });
             format!(
                 "{} / {}{}{}",
-                snapshot.matched, snapshot.candidates, state, error
+                snapshot.matched, snapshot.candidates, state, diagnostic
             )
         } else {
             "Matching…".to_owned()
@@ -783,7 +787,7 @@ fn display(text: &str) -> Cow<'_, str> {
 }
 
 fn match_spans<'a>(spans: &mut Vec<Span<'a>>, item: &'a SearchMatch, matched: Style) {
-    let text = &item.candidate.text;
+    let text = item.display_text();
     let mut offset = 0;
     for &(start, end) in &item.ranges {
         if start < offset
@@ -927,6 +931,7 @@ mod tests {
                 modified: None,
                 location: None,
             }),
+            label: None,
             score: 0,
             kind: kiri_core::MatchKind::All,
             ranges: Vec::new(),
@@ -952,6 +957,7 @@ mod tests {
                     matched: 2,
                     results: vec![result(1), result(2)],
                     error: None,
+                    warning: None,
                 }),
                 false,
                 None,
@@ -1045,6 +1051,7 @@ mod tests {
                 matched: 1,
                 results: vec![result(1)],
                 error: None,
+                warning: None,
             })
         };
         let finder = Finder::new(
@@ -1072,6 +1079,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn label_render_error_is_visible_without_preventing_resume() {
+        let (session, input) = kiri_core::Session::start_with_display(
+            kiri_core::SessionOptions {
+                query: "original".into(),
+                ..Default::default()
+            },
+            |_| Err("cannot format label".into()),
+        );
+        let mut snapshots = session.subscribe();
+        input
+            .send(kiri_core::ProviderEvent::Candidate(
+                kiri_core::CandidateInput::new("original label", b"path.txt".to_vec()),
+            ))
+            .await
+            .unwrap();
+        drop(input);
+        let snapshot = tokio::time::timeout(
+            Duration::from_secs(5),
+            snapshots.wait_for(|snapshot| !snapshot.discovering && !snapshot.matching),
+        )
+        .await
+        .expect("search did not settle")
+        .unwrap()
+        .clone();
+        let mut finder = Finder::new(snapshot, false, None, None, InputMode::Insert);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(64, 8)).unwrap();
+        terminal.draw(|frame| finder.draw(frame)).unwrap();
+        let row = |y| {
+            let buffer = terminal.backend().buffer();
+            (0..64).map(|x| buffer[(x, y)].symbol()).collect::<String>()
+        };
+        assert!(row(4).contains("original label"));
+        assert!(row(7).contains("cannot format label"));
+
+        let outcome = finder.outcome(None);
+        assert!(outcome.savable);
+        assert_eq!(outcome.query, "original");
+        assert_eq!(outcome.selected.unwrap().value, "path.txt");
+    }
+
+    #[tokio::test]
     async fn does_not_save_selection_from_the_previous_query() {
         let (session, _input) = kiri_core::Session::start(kiri_core::SessionOptions::default());
         let snapshot = Arc::new(Snapshot {
@@ -1084,6 +1132,7 @@ mod tests {
             matched: 1,
             results: vec![result(1)],
             error: None,
+            warning: None,
         });
         let mut finder = Finder::new(
             snapshot.clone(),
@@ -1112,6 +1161,7 @@ mod tests {
                 matched: 10,
                 results: (1..=10).map(result).collect(),
                 error: None,
+                warning: None,
             }),
             true,
             None,
@@ -1220,6 +1270,7 @@ mod tests {
             matched: 1,
             results: vec![hit],
             error: Some("permission denied".into()),
+            warning: None,
         });
         let mut finder = Finder::new(snapshot, false, None, None, InputMode::Insert);
         finder.theme = theme;

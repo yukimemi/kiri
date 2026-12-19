@@ -3,7 +3,7 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use anyhow::{Result, ensure};
 use kiri_core::{
     CandidateInput, GrepSession, HistoryMap, Preview, PreviewOptions, ProviderEvent, Session,
-    SessionOptions, Snapshot, preview, spawn_files,
+    SessionOptions, Snapshot, preview,
 };
 use kiri_protocol::{
     Event, Request, ResumeState, SearchOptions, Source, VERSION, read_frame, write_frame,
@@ -239,11 +239,7 @@ impl Worker {
                 let search = self.search_options("files", query, &overrides)?;
                 let metadata =
                     search.sort.needs_metadata() || search.empty_query_sort.needs_metadata();
-                let (session, input) = Session::start(search);
-                if let Some(history) = &self.history {
-                    session.set_history(history.clone());
-                }
-                let mut file_options = self.config.files.clone();
+                let mut file_options = self.config.files_options();
                 if let Some(hidden) = options.hidden {
                     file_options.hidden = hidden;
                 }
@@ -251,12 +247,17 @@ impl Worker {
                     file_options.respect_ignore = respect_ignore;
                 }
                 file_options.metadata |= metadata;
-                spawn_files(PathBuf::from(root), file_options, input);
+                let session =
+                    self.config
+                        .start_files(PathBuf::from(root), file_options, search, true);
+                if let Some(history) = &self.history {
+                    session.set_history(history.clone());
+                }
                 Engine::Files(session)
             }
             Source::Items { items } => {
                 let search = self.search_options("items", query, &overrides)?;
-                let (session, input) = Session::start(search);
+                let (session, input) = self.config.start_candidates(Some("items"), search);
                 tokio::spawn(async move {
                     for item in items {
                         if input
@@ -277,7 +278,7 @@ impl Worker {
                 let cwd = PathBuf::from(root);
                 ensure!(cwd.is_absolute(), "Git files root must be absolute");
                 let search = self.search_options("items", query, &overrides)?;
-                let (session, input) = Session::start(search);
+                let (session, input) = self.config.start_candidates(Some("git_files"), search);
                 git_files::spawn(cwd, input);
                 Engine::Items(session)
             }
@@ -297,7 +298,7 @@ impl Worker {
                 if let Some(respect_ignore) = options.respect_ignore {
                     grep.files.respect_ignore = respect_ignore;
                 }
-                Engine::Grep(GrepSession::start(grep))
+                Engine::Grep(self.config.start_grep(grep, true))
             }
         };
         let snapshots = engine.subscribe();
