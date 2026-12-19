@@ -15,6 +15,30 @@ pub(super) struct DisplayPart {
 
 const EMIT_PART: &str = "__kiri_display_part";
 
+pub(super) fn default_files() -> Result<DisplayFormat> {
+    compile(
+        "files",
+        "{{ parts.name }}{{ parts.dir }}",
+        Some(HashMap::from([
+            (
+                "name".into(),
+                DisplayPart {
+                    text: "{{ path | path_file_name }}".into(),
+                    style: LabelStyle::Accent,
+                },
+            ),
+            (
+                "dir".into(),
+                DisplayPart {
+                    text: "{% set parent = path | path_parent %}{% if parent %}  {{ parent }}{% endif %}"
+                        .into(),
+                    style: LabelStyle::Muted,
+                },
+            ),
+        ])),
+    )
+}
+
 pub(super) fn compile(
     picker: &str,
     source: &str,
@@ -53,12 +77,6 @@ pub(super) fn compile(
         .add_raw_template(&name, &layout)
         .with_context(|| format!("compiling {name}"))?;
     let templates = std::mem::take(engine.tera_mut());
-    if !configured && source.contains("parts") {
-        ensure!(
-            !templates.get_template_variables(&name)?.contains("parts"),
-            "{name} references display parts but pickers.{picker}.display_parts is not defined"
-        );
-    }
     if !styled {
         return Ok(Arc::new(move |context| {
             templates

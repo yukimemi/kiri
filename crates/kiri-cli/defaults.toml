@@ -36,28 +36,6 @@ mode = "notify"
 # Live grep stops after this many matching lines.
 max_results = 1000
 
-[pickers.files]
-display_format = '{% raw %}{{ parts.name }}{{ parts.dir }}{% endraw %}'
-
-[pickers.files.display_parts.name]
-text = '{% raw %}{{ path | path_file_name }}{% endraw %}'
-style = "accent"
-
-[pickers.files.display_parts.dir]
-text = '{% raw %}{% set parent = path | path_parent %}{% if parent %}  {{ parent }}{% endif %}{% endraw %}'
-style = "muted"
-
-[pickers.git_files]
-display_format = '{% raw %}{{ parts.name }}{{ parts.dir }}{% endraw %}'
-
-[pickers.git_files.display_parts.name]
-text = '{% raw %}{{ path | path_file_name }}{% endraw %}'
-style = "accent"
-
-[pickers.git_files.display_parts.dir]
-text = '{% raw %}{% set parent = path | path_parent %}{% if parent %}  {{ parent }}{% endif %}{% endraw %}'
-style = "muted"
-
 # Override search options for an individual picker, for example:
 # [pickers.files.sorter]
 # empty_query_order = "path"

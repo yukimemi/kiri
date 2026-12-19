@@ -102,12 +102,12 @@ async fn invalid_display_parts_are_configuration_errors() -> Result<()> {
         (Some("{{ parts.name }}"), "bright", "bright"),
     ] {
         let layout = format.map_or_else(String::new, |source| {
-            format!("[pickers.items]\ndisplay_format = '''{{% raw %}}{source}{{% endraw %}}'''\n")
+            format!("[pickers.files]\ndisplay_format = '''{{% raw %}}{source}{{% endraw %}}'''\n")
         });
         fs::write(
             &config,
             format!(
-                "{layout}[pickers.items.display_parts.name]\ntext = 'file'\nstyle = '{style}'\n"
+                "{layout}[pickers.files.display_parts.name]\ntext = 'file'\nstyle = '{style}'\n"
             ),
         )?;
         let output = kiri(&config)
@@ -323,17 +323,9 @@ async fn worker_items_match_original_text_and_return_the_opaque_action() -> Resu
 }
 
 #[tokio::test]
-async fn worker_git_files_use_their_own_format_and_return_the_tracked_path() -> Result<()> {
+async fn worker_git_files_use_relative_paths_by_default_and_allow_overrides() -> Result<()> {
     let work = tempfile::tempdir()?;
     let config = work.path().join("kiri.toml");
-    write_config(
-        &config,
-        &[
-            ("files", NAME_FORMAT),
-            ("items", "item: {{ text }}"),
-            ("git_files", "tracked: {{ path }}"),
-        ],
-    )?;
     let root = work.path().join("repo");
     fs::create_dir_all(root.join("src"))?;
     fs::write(root.join("src/report.txt"), "")?;
@@ -354,22 +346,35 @@ async fn worker_git_files_use_their_own_format_and_return_the_tracked_path() -> 
         );
     }
 
-    let mut worker = Worker::start(&config).await?;
-    let hit = worker
-        .open_hit(
-            Source::GitFiles {
-                root: root.join("src").to_string_lossy().into_owned(),
-            },
-            "report.txt",
-        )
-        .await?;
-    assert_eq!(hit.text, "tracked: src/report.txt");
-    assert!(Path::new(&hit.value).is_absolute());
-    assert_eq!(
-        fs::canonicalize(&hit.value)?,
-        root.join("src/report.txt").canonicalize()?
-    );
-    worker.shutdown(3).await
+    let formats = [
+        ("files", NAME_FORMAT),
+        ("items", "item: {{ text }}"),
+        ("git_files", "tracked: {{ path }}"),
+    ];
+    for (formats, expected) in [
+        (&formats[..2], "src/report.txt"),
+        (&formats[..], "tracked: src/report.txt"),
+    ] {
+        write_config(&config, formats)?;
+        let mut worker = Worker::start(&config).await?;
+        let hit = worker
+            .open_hit(
+                Source::GitFiles {
+                    root: root.join("src").to_string_lossy().into_owned(),
+                },
+                "report.txt",
+            )
+            .await?;
+        assert_eq!(hit.text, expected);
+        assert!(hit.styles.is_empty());
+        assert!(Path::new(&hit.value).is_absolute());
+        assert_eq!(
+            fs::canonicalize(&hit.value)?,
+            root.join("src/report.txt").canonicalize()?
+        );
+        worker.shutdown(3).await?;
+    }
+    Ok(())
 }
 
 fn files_source(root: &Path) -> Source {
@@ -598,7 +603,10 @@ async fn worker_files_display_remaps_highlights_and_preserves_preview_path() -> 
     assert_eq!(Path::new(&default_hit.value), file.as_path());
     default_worker.shutdown(3).await?;
 
-    write_config(&default_config, &[("files", "{{ path }}")])?;
+    write_config(
+        &default_config,
+        &[("files", "{% set parts = path %}{{ parts }}")],
+    )?;
     let mut plain_worker = Worker::start(&default_config).await?;
     let plain_hit = plain_worker
         .open_hit(files_source(&root), "parent-only")
@@ -607,6 +615,21 @@ async fn worker_files_display_remaps_highlights_and_preserves_preview_path() -> 
     assert!(plain_hit.styles.is_empty());
     assert_eq!(plain_hit.ranges, [(0, "parent-only".len())]);
     plain_worker.shutdown(3).await?;
+    let output = kiri(&default_config)
+        .arg("files")
+        .arg(&root)
+        .args(["--matcher", "exact", "--filter", "parent-only", "--print0"])
+        .output()
+        .await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout.strip_suffix(b"\0"),
+        Some(file.as_os_str().as_encoded_bytes())
+    );
 
     let mut worker = Worker::start(&config).await?;
     let hit = worker.open_hit(files_source(&root), "parent-only").await?;

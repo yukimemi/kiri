@@ -98,7 +98,7 @@ impl HistoryConfig {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PickerOptions {
     matcher: Option<MatcherOverride>,
@@ -230,6 +230,7 @@ impl Config {
 
     fn prepare(&mut self) -> Result<()> {
         validate_search_options(self.max_results, self.sorter.history_weight)?;
+        self.pickers.entry("files".into()).or_default();
         for (name, picker) in &mut self.pickers {
             validate_search_options(
                 picker.max_results.unwrap_or(self.max_results),
@@ -250,6 +251,8 @@ impl Config {
                     &source,
                     picker.display_parts.take(),
                 )?);
+            } else if name == "files" {
+                picker.display = Some(display::default_files()?);
             }
         }
         let half_life = self.history.half_life_days * 86_400_000.0;
