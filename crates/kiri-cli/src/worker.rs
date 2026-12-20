@@ -7,7 +7,7 @@ use kiri_core::{
 };
 use kiri_protocol::{
     Event, NAMED_SOURCES_CAPABILITY, Request, ResumeState, SearchOptions, Source, VERSION,
-    read_frame, write_frame, write_snapshot,
+    WireValue, read_frame, write_frame, write_snapshot,
 };
 use tokio::{
     io::{self, AsyncWrite, AsyncWriteExt},
@@ -369,7 +369,7 @@ impl Worker {
         &mut self,
         request_id: u64,
         session_id: u64,
-        path: String,
+        path: WireValue<'static>,
         line: Option<u32>,
         before: Option<usize>,
         after: Option<usize>,
@@ -378,7 +378,20 @@ impl Worker {
             .sessions
             .get_mut(&session_id)
             .ok_or_else(|| anyhow::anyhow!("unknown session {session_id}"))?;
-        ensure!(!path.is_empty(), "preview path must not be empty");
+        ensure!(
+            !path.as_bytes().is_empty(),
+            "preview path must not be empty"
+        );
+        let path = match path {
+            WireValue::Text(text) => PathBuf::from(text.into_owned()),
+            #[cfg(unix)]
+            WireValue::Bytes(bytes) => {
+                use std::os::unix::ffi::OsStringExt;
+                PathBuf::from(std::ffi::OsString::from_vec(bytes.into_owned()))
+            }
+            #[cfg(not(unix))]
+            WireValue::Bytes(bytes) => PathBuf::from(String::from_utf8(bytes.into_owned())?),
+        };
         if let Some(job) = session.preview.take() {
             job.task.abort();
         }
@@ -391,7 +404,7 @@ impl Worker {
         };
         let replies = self.previews.clone();
         let task = tokio::spawn(async move {
-            let preview = preview(PathBuf::from(path), options).await;
+            let preview = preview(path, options).await;
             let _ = replies
                 .send(PreviewReply {
                     request_id,
@@ -484,7 +497,7 @@ impl Worker {
                             self.enqueue_history(HistoryRequest::Record {
                                 request_id,
                                 session_id,
-                                values: values.into_iter().map(String::into_bytes).collect(),
+                                values: values.into_iter().map(WireValue::into_bytes).collect(),
                             })
                         } else {
                             Ok(())
@@ -750,7 +763,7 @@ mod tests {
             SearchOptions::default(),
         )?;
 
-        worker.preview(2, 1, path.clone(), Some(2), Some(0), Some(0))?;
+        worker.preview(2, 1, path.clone().into(), Some(2), Some(0), Some(0))?;
         let reply = tokio::time::timeout(std::time::Duration::from_secs(5), preview_rx.recv())
             .await?
             .expect("expected preview reply");

@@ -287,6 +287,11 @@ uses `text` for matching when supplied. A text-only row is not a file target,
 even if it looks like a path; the CLI prints its original text. Custom pickers
 do not replace the saved files or grep session.
 
+On Unix, path lists preserve filename bytes even when they are not UTF-8.
+In worker snapshots, `path` and `value` for such a row are MessagePack
+binary values; pass those same bytes back for preview or acceptance.
+UTF-8 paths and display text remain MessagePack strings.
+
 ### Styled label parts
 
 Define named `display_parts` for any picker to style individual pieces of its

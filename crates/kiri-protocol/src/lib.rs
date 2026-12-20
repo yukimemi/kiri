@@ -3,13 +3,105 @@
 
 use anyhow::{Context, Result, ensure};
 use kiri_core::{CaseSensitivity, LabelSpan, MatchKind, MatcherMode, Preview, Snapshot, SortOrder};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{borrow::Cow, io::Write};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{DeserializeOwned, Visitor},
+};
+use std::{borrow::Cow, fmt, io::Write};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const VERSION: u32 = 2;
 pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 pub const NAMED_SOURCES_CAPABILITY: &str = "named_sources";
+
+/// Action data is a MessagePack string for UTF-8 and binary for native paths
+/// that cannot be expressed as UTF-8. Display text is always a string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WireValue<'a> {
+    Text(Cow<'a, str>),
+    Bytes(Cow<'a, [u8]>),
+}
+
+impl WireValue<'_> {
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Text(text) => text.as_bytes(),
+            Self::Bytes(bytes) => bytes,
+        }
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Text(text) => text.into_owned().into_bytes(),
+            Self::Bytes(bytes) => bytes.into_owned(),
+        }
+    }
+}
+
+impl From<String> for WireValue<'static> {
+    fn from(text: String) -> Self {
+        Self::Text(Cow::Owned(text))
+    }
+}
+
+impl From<&str> for WireValue<'static> {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+impl Serialize for WireValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Text(text) => serializer.serialize_str(text),
+            Self::Bytes(bytes) => serializer.serialize_bytes(bytes),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WireValue<'static> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Action;
+
+        impl Visitor<'_> for Action {
+            type Value = WireValue<'static>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a string or binary action value")
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                text: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(text.into())
+            }
+
+            fn visit_string<E: serde::de::Error>(
+                self,
+                text: String,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(text.into())
+            }
+
+            fn visit_bytes<E: serde::de::Error>(
+                self,
+                bytes: &[u8],
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(WireValue::Bytes(Cow::Owned(bytes.to_vec())))
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(
+                self,
+                bytes: Vec<u8>,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(WireValue::Bytes(Cow::Owned(bytes)))
+            }
+        }
+
+        deserializer.deserialize_any(Action)
+    }
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct SearchOptions {
@@ -110,7 +202,7 @@ pub enum Request {
     Preview {
         request_id: u64,
         session_id: u64,
-        path: String,
+        path: WireValue<'static>,
         line: Option<u32>,
         before: Option<usize>,
         after: Option<usize>,
@@ -118,7 +210,7 @@ pub enum Request {
     Accept {
         request_id: u64,
         session_id: u64,
-        values: Vec<String>,
+        values: Vec<WireValue<'static>>,
     },
     Close {
         request_id: u64,
@@ -141,10 +233,10 @@ pub struct Match<'a> {
     pub id: u64,
     /// Presentation text; unchanged from the candidate text unless formatted.
     pub text: &'a str,
-    pub value: Cow<'a, str>,
+    pub value: WireValue<'a>,
     /// Explicit absolute file action for a configured source.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<Cow<'a, str>>,
+    pub path: Option<WireValue<'a>>,
     pub score: u32,
     pub kind: &'a MatchKind,
     /// Half-open UTF-8 byte ranges in `text`.
@@ -256,7 +348,15 @@ impl<'a> SnapshotData<'a> {
             if text.len().min(original.len()) + value_len + action_len > remaining {
                 break;
             }
-            let value = String::from_utf8_lossy(&result.candidate.value);
+            let bytes = result.candidate.value.as_slice();
+            let value = if result.candidate.file_target {
+                match std::str::from_utf8(bytes) {
+                    Ok(text) => WireValue::Text(Cow::Borrowed(text)),
+                    Err(_) => WireValue::Bytes(Cow::Borrowed(bytes)),
+                }
+            } else {
+                WireValue::Text(String::from_utf8_lossy(bytes))
+            };
             let mut entry = Match {
                 id: result.candidate.id,
                 text,
@@ -270,8 +370,8 @@ impl<'a> SnapshotData<'a> {
                 column: result.candidate.location.map(|location| location.column),
             };
             let fitting_size = |entry: &Match<'_>| -> Result<Option<usize>> {
-                let action_len = entry.path.as_deref().map_or(0, str::len);
-                if entry.text.len() + entry.value.len() + action_len > remaining {
+                let action_len = entry.path.as_ref().map_or(0, |path| path.as_bytes().len());
+                if entry.text.len() + entry.value.as_bytes().len() + action_len > remaining {
                     return Ok(None);
                 }
                 let len = encoded_len(entry)?;
@@ -693,7 +793,7 @@ mod tests {
             panic!("expected preview");
         };
         assert_eq!((request_id, session_id, line), (7, 3, Some(42)));
-        assert_eq!(path, "C:\\repo\\src\\main.rs");
+        assert_eq!(path, "C:\\repo\\src\\main.rs".into());
         assert_eq!((before, after), (None, Some(5)));
 
         // Optional keys may be omitted entirely by the client.

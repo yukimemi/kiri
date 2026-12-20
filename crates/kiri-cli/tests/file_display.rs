@@ -387,6 +387,140 @@ empty_query_order = 'index:asc'
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn path_list_worker_shutdown_does_not_wait_for_fifo_eof() -> Result<()> {
+    use std::io::Write;
+
+    let work = tempfile::tempdir()?;
+    let root = work.path();
+    let config = root.join("kiri.toml");
+    let fifo = root.join("paths");
+    write_path_list_config(&config)?;
+    assert!(Command::new("mkfifo").arg(&fifo).status().await?.success());
+
+    let mut worker = Worker::start(&config).await?;
+    worker.open(named_source("listed", root), "").await?;
+    let (send, receive) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(fs::OpenOptions::new().write(true).open(fifo));
+    });
+    let mut writer = timeout(Duration::from_secs(5), receive).await???;
+    writer.write_all(b"seen.txt\n")?;
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Reply::Snapshot { snapshot, .. } = worker.read_reply().await?
+                && let Some(hit) = snapshot.results.first()
+            {
+                assert_eq!(Path::new(&hit.value), root.join("seen.txt"));
+                assert!(snapshot.discovering);
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await??;
+    worker.shutdown(3).await?;
+    drop(writer);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn path_list_worker_previews_and_selects_the_original_filename_bytes() -> Result<()> {
+    use kiri_protocol::WireValue;
+    use std::os::unix::ffi::OsStrExt;
+
+    let work = tempfile::tempdir()?;
+    let root = work.path();
+    let config = root.join("kiri.toml");
+    write_path_list_config(&config)?;
+    let filename = b"report-\xff.txt";
+    let actual = root.join(std::ffi::OsStr::from_bytes(filename));
+    fs::write(&actual, "original file\n")?;
+    fs::write(root.join("report-\u{fffd}.txt"), "different file\n")?;
+    fs::write(root.join("paths"), b"report-\xff.txt\n")?;
+
+    let expected = actual.as_os_str().as_bytes();
+    let output = kiri(&config)
+        .args(["pick", "listed"])
+        .arg(root)
+        .args(["--filter", "", "--print0"])
+        .output()
+        .await?;
+    assert!(output.status.success());
+    assert_eq!(output.stdout.strip_suffix(b"\0"), Some(expected));
+
+    let mut worker = Worker::start(&config).await?;
+    worker.open(named_source("listed", root), "").await?;
+    let snapshot = worker.settled_snapshot_as::<WireValue<'static>>(0).await?;
+    let [hit] = snapshot.results.as_slice() else {
+        bail!("expected one file");
+    };
+    assert_eq!(hit.text, "report-\u{fffd}.txt");
+    let Some(path @ WireValue::Bytes(_)) = &hit.path else {
+        bail!("expected a binary file action");
+    };
+    assert_eq!(path.as_bytes(), expected);
+    assert_eq!(hit.value, *path);
+    assert_eq!(
+        fs::read(std::ffi::OsStr::from_bytes(hit.value.as_bytes()))?,
+        b"original file\n"
+    );
+
+    worker
+        .send(Request::Preview {
+            request_id: 3,
+            session_id: 1,
+            path: path.clone(),
+            line: None,
+            before: None,
+            after: None,
+        })
+        .await?;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Reply::Preview {
+                request_id: 3,
+                preview,
+            } = worker.read_reply_as::<WireValue<'static>>().await?
+            {
+                assert_eq!(preview.lines, ["original file"]);
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await??;
+    worker
+        .send(Request::Accept {
+            request_id: 4,
+            session_id: 1,
+            values: vec![hit.value.clone()],
+        })
+        .await?;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Reply::Ack { request_id: 4 } =
+                worker.read_reply_as::<WireValue<'static>>().await?
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await??;
+    worker.shutdown(5).await
+}
+
+#[cfg(unix)]
+fn write_path_list_config(config: &Path) -> Result<()> {
+    fs::write(
+        config,
+        "[history]\nenabled = false\n[update]\nmode = 'off'\n\
+         [sources.listed]\nkind = 'path_list'\nfile = 'paths'\n",
+    )?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn argv_source_keeps_labels_separate_from_actions_in_cli_and_worker() -> Result<()> {
     let work = tempfile::tempdir()?;
@@ -691,14 +825,18 @@ fn grep_source(root: &Path) -> Source {
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum Reply {
+enum Reply<V = String> {
+    #[cfg(unix)]
+    Ack {
+        request_id: u64,
+    },
     Hello {
         #[serde(default)]
         capabilities: Vec<String>,
     },
     Snapshot {
         revision: u64,
-        snapshot: Snapshot,
+        snapshot: Snapshot<V>,
     },
     Preview {
         request_id: u64,
@@ -712,20 +850,20 @@ enum Reply {
 }
 
 #[derive(Deserialize)]
-struct Snapshot {
+struct Snapshot<V = String> {
     discovering: bool,
     matching: bool,
-    results: Vec<Hit>,
+    results: Vec<Hit<V>>,
     error: Option<String>,
     warning: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct Hit {
+struct Hit<V = String> {
     id: u64,
     text: String,
-    value: String,
-    path: Option<String>,
+    value: V,
+    path: Option<V>,
     ranges: Vec<(usize, usize)>,
     #[serde(default)]
     styles: Vec<WireStyle>,
@@ -788,6 +926,10 @@ impl Worker {
     }
 
     async fn read_reply(&mut self) -> Result<Reply> {
+        self.read_reply_as().await
+    }
+
+    async fn read_reply_as<V: serde::de::DeserializeOwned>(&mut self) -> Result<Reply<V>> {
         let reply = read_frame(&mut self.output)
             .await?
             .context("worker closed stdout")?;
@@ -826,9 +968,16 @@ impl Worker {
     }
 
     async fn settled_snapshot(&mut self, expected_revision: u64) -> Result<Snapshot> {
+        self.settled_snapshot_as(expected_revision).await
+    }
+
+    async fn settled_snapshot_as<V: serde::de::DeserializeOwned>(
+        &mut self,
+        expected_revision: u64,
+    ) -> Result<Snapshot<V>> {
         timeout(Duration::from_secs(5), async {
             loop {
-                if let Reply::Snapshot { revision, snapshot } = self.read_reply().await?
+                if let Reply::Snapshot { revision, snapshot } = self.read_reply_as().await?
                     && revision == expected_revision
                     && !snapshot.discovering
                     && !snapshot.matching
@@ -958,7 +1107,7 @@ async fn worker_files_display_remaps_highlights_and_preserves_preview_path() -> 
         .send(Request::Preview {
             request_id: 4,
             session_id: 1,
-            path: updated.value,
+            path: updated.value.into(),
             line: None,
             before: None,
             after: None,

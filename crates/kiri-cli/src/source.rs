@@ -1,5 +1,6 @@
 use std::{
-    io,
+    fs::File,
+    io::{self, BufRead},
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -8,7 +9,6 @@ use anyhow::{Context, Result, bail, ensure};
 use kiri_core::{CandidateInput, ProviderEvent};
 use serde::Deserialize;
 use tokio::{
-    fs::File,
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
     process::Command,
     sync::mpsc,
@@ -84,21 +84,65 @@ impl SourceConfig {
                 let file = crate::config::expand_home(&file)?;
                 let file = normalize_path(&root, &file)
                     .with_context(|| format!("resolving path list {}", file.display()))?;
-                let origin = format!("path list {}", file.display());
-                let reader = File::open(&file)
-                    .await
-                    .with_context(|| format!("opening {origin}"))?;
-                stream(reader, &origin, input, |line| {
-                    if line.is_empty() {
-                        return Ok(None);
-                    }
-                    file_candidate(&root, native_path(line)?, None).map(Some)
-                })
-                .await
+                let input = input.clone();
+                // A FIFO can block even in open(). Like stdin, this reader must
+                // not hold up Tokio runtime shutdown after its session closes.
+                std::thread::Builder::new()
+                    .name("kiri-path-list".into())
+                    .spawn(move || {
+                        if let Err(error) = read_path_list(&root, &file, &input) {
+                            let _ = input.blocking_send(ProviderEvent::Error(format!("{error:#}")));
+                        }
+                    })
+                    .context("starting path list reader")?;
+                Ok(())
             }
             Self::Command { argv } => run_command(&root, &argv, input).await,
         }
     }
+}
+
+fn read_path_list(root: &Path, file: &Path, input: &mpsc::Sender<ProviderEvent>) -> Result<()> {
+    if input.is_closed() {
+        return Ok(());
+    }
+    let origin = format!("path list {}", file.display());
+    let file = File::open(file).with_context(|| format!("opening {origin}"))?;
+    let mut reader = io::BufReader::new(file);
+    let mut buffer = Vec::new();
+    for number in 1.. {
+        if input.is_closed() {
+            break;
+        }
+        buffer.clear();
+        if reader
+            .read_until(b'\n', &mut buffer)
+            .with_context(|| format!("reading {origin} at line {number}"))?
+            == 0
+        {
+            break;
+        }
+        let line = record(&buffer);
+        if line.is_empty() {
+            continue;
+        }
+        let candidate = native_path(line)
+            .and_then(|path| file_candidate(root, path, None))
+            .with_context(|| format!("{origin}, line {number}"))?;
+        if input
+            .blocking_send(ProviderEvent::Candidate(candidate))
+            .is_err()
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn record(buffer: &[u8]) -> &[u8] {
+    buffer
+        .strip_suffix(b"\n")
+        .map_or(buffer, |line| line.strip_suffix(b"\r").unwrap_or(line))
 }
 
 /// Resolve a path without requiring the target to exist or following symlinks.
@@ -170,7 +214,7 @@ async fn stream(
     reader: impl AsyncRead + Unpin,
     origin: &str,
     input: &mpsc::Sender<ProviderEvent>,
-    mut parse: impl FnMut(&[u8]) -> Result<Option<CandidateInput>>,
+    mut parse: impl FnMut(&[u8]) -> Result<CandidateInput>,
 ) -> Result<()> {
     let mut reader = BufReader::new(reader);
     let mut buffer = Vec::new();
@@ -186,16 +230,12 @@ async fn stream(
         {
             return Ok(());
         }
-        let line = buffer
-            .strip_suffix(b"\n")
-            .map_or(buffer.as_slice(), |line| {
-                line.strip_suffix(b"\r").unwrap_or(line)
-            });
-        if let Some(candidate) = parse(line).with_context(|| format!("{origin}, line {number}"))?
-            && input
-                .send(ProviderEvent::Candidate(candidate))
-                .await
-                .is_err()
+        let candidate =
+            parse(record(&buffer)).with_context(|| format!("{origin}, line {number}"))?;
+        if input
+            .send(ProviderEvent::Candidate(candidate))
+            .await
+            .is_err()
         {
             return Ok(());
         }
@@ -234,9 +274,7 @@ async fn run_command(
         .with_context(|| format!("starting {origin}"))?;
     let stdout = child.stdout.take().expect("piped source stdout");
     let mut stderr = child.stderr.take().expect("piped source stderr");
-    let candidates = stream(stdout, &origin, input, |line| {
-        command_item(root, line).map(Some)
-    });
+    let candidates = stream(stdout, &origin, input, |line| command_item(root, line));
     let status = async {
         // Read both pipes concurrently, but bound retained diagnostics.
         let mut diagnostics = Vec::new();
@@ -321,7 +359,7 @@ mod tests {
         let records =
             b"{\"text\":\"opaque/a.txt\"}\n{\"text\":\"a label\",\"path\":\"real/a.txt\"}\n{}";
         let result = stream(records.as_slice(), "test source", &input, |line| {
-            command_item(root.path(), line).map(Some)
+            command_item(root.path(), line)
         })
         .await;
         let error = format!("{:#}", result.unwrap_err());
