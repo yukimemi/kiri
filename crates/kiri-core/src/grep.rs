@@ -311,6 +311,7 @@ fn collect(
                 id,
                 text,
                 value: hit.path.as_os_str().as_encoded_bytes().to_vec(),
+                file_target: false,
                 size: None,
                 modified: None,
                 location: Some(location),

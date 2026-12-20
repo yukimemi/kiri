@@ -60,7 +60,7 @@ struct History {
     stats: Arc<HistoryMap>,
 }
 
-type DisplayFormat = Box<dyn FnMut(&str) -> Result<StyledLabel, String> + Send>;
+type DisplayFormat = Box<dyn FnMut(&Candidate) -> Result<StyledLabel, String> + Send>;
 
 struct Display {
     format: DisplayFormat,
@@ -77,7 +77,7 @@ impl Display {
         self.labels
             .entry(candidate.id)
             .or_insert_with(|| {
-                let rendered = DisplayLabel::new((self.format)(&candidate.text)?, &candidate.text);
+                let rendered = DisplayLabel::new((self.format)(candidate)?, &candidate.text);
                 let overlap = rendered
                     .text
                     .as_deref()
@@ -115,7 +115,16 @@ impl Session {
     /// Empty, invalid UTF-8 and overlapping spans are discarded.
     pub fn start_with_styled_display(
         options: SessionOptions,
-        format: impl FnMut(&str) -> Result<StyledLabel, String> + Send + 'static,
+        mut format: impl FnMut(&str) -> Result<StyledLabel, String> + Send + 'static,
+    ) -> (Self, mpsc::Sender<ProviderEvent>) {
+        Self::start_with_candidate_display(options, move |candidate| format(&candidate.text))
+    }
+
+    /// Like [`Self::start_with_styled_display`], with the original candidate
+    /// available to the formatter so it can distinguish the label and action.
+    pub fn start_with_candidate_display(
+        options: SessionOptions,
+        format: impl FnMut(&Candidate) -> Result<StyledLabel, String> + Send + 'static,
     ) -> (Self, mpsc::Sender<ProviderEvent>) {
         Self::start_inner(options, Some(Box::new(format)))
     }

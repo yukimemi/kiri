@@ -20,6 +20,8 @@ pub use sorter::SortOrder;
 pub struct CandidateInput {
     pub text: String,
     pub value: Vec<u8>,
+    /// The action value is an absolute file path from a configured source.
+    pub file_target: bool,
     pub size: Option<u64>,
     pub modified: Option<i64>,
 }
@@ -29,6 +31,7 @@ impl CandidateInput {
         Self {
             text: text.into(),
             value,
+            file_target: false,
             size: None,
             modified: None,
         }
@@ -47,6 +50,9 @@ pub struct Candidate {
     pub id: u64,
     pub text: String,
     pub value: Vec<u8>,
+    /// The action value is an absolute file path from a configured source.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub file_target: bool,
     pub size: Option<u64>,
     pub modified: Option<i64>,
     /// Set by providers whose candidates point into a file (live grep).
@@ -59,6 +65,7 @@ impl Candidate {
             id,
             text: input.text,
             value: input.value,
+            file_target: input.file_target,
             size: input.size,
             modified: input.modified,
             location: None,

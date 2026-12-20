@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail};
 use kiri_core::MatcherMode;
 use kiri_protocol::{
-    FileOptions, Item, Request, SearchOptions, Source, VERSION, read_frame, write_frame,
+    FileOptions, Item, NAMED_SOURCES_CAPABILITY, Request, SearchOptions, Source, VERSION,
+    read_frame, write_frame,
 };
 use serde::Deserialize;
 use std::{fs, path::Path, process::Stdio, time::Duration};
@@ -344,6 +345,234 @@ async fn stdin_filter_matches_original_text_and_prints_original_bytes() -> Resul
 }
 
 #[tokio::test]
+async fn chronicle_path_list_resolves_against_root_in_input_order() -> Result<()> {
+    let work = tempfile::tempdir()?;
+    let config = work.path().join("kiri.toml");
+    let root = work.path().join("root");
+    fs::create_dir(&root)?;
+    fs::write(root.join("chronicle.txt"), "z-recent.txt\r\na-older.txt\n")?;
+    for file in ["z-recent.txt", "a-older.txt"] {
+        fs::write(root.join(file), "")?;
+    }
+    fs::write(
+        &config,
+        "\
+[history]
+enabled = false
+[sources.chronicle]
+kind = 'path_list'
+file = 'chronicle.txt'
+[pickers.chronicle.sorter]
+empty_query_order = 'index:asc'
+",
+    )?;
+
+    let output = kiri(&config)
+        .args(["pick", "chronicle"])
+        .arg(&root)
+        .args(["--filter", "", "--print0"])
+        .output()
+        .await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut expected = Vec::new();
+    for file in ["z-recent.txt", "a-older.txt"] {
+        expected.extend_from_slice(root.join(file).as_os_str().as_encoded_bytes());
+        expected.push(0);
+    }
+    assert_eq!(output.stdout, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn argv_source_keeps_labels_separate_from_actions_in_cli_and_worker() -> Result<()> {
+    let work = tempfile::tempdir()?;
+    let root = work.path();
+    let config = root.join("kiri.toml");
+    let path = root.join("target.txt");
+    fs::write(&path, "preview content\n")?;
+    fs::write(
+        root.join("candidate records.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({"text": "needle label", "path": "target.txt"}),
+            serde_json::json!({"text": path.to_str().context("UTF-8 fixture path")?}),
+        ),
+    )?;
+    let init = Command::new("git")
+        .args(["init", "--quiet", "--template="])
+        .current_dir(root)
+        .output()
+        .await?;
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let blob = Command::new("git")
+        .args(["hash-object", "-w", "--", "candidate records.jsonl"])
+        .current_dir(root)
+        .output()
+        .await?;
+    assert!(
+        blob.status.success(),
+        "{}",
+        String::from_utf8_lossy(&blob.stderr)
+    );
+    let blob = std::str::from_utf8(&blob.stdout)?.trim();
+    fs::write(
+        &config,
+        format!(
+            r#"[history]
+enabled = false
+[sources.commands]
+kind = 'command'
+argv = ['git', 'cat-file', 'blob', '{blob}']
+[pickers.commands.matcher]
+mode = 'exact'
+[pickers.commands]
+display_format = '''{{% raw %}}{{% if path is defined %}}{{{{ text }}}} -> {{{{ path | path_file_name }}}}{{% else %}}plain: {{{{ text }}}}{{% endif %}}{{% endraw %}}'''
+"#,
+        ),
+    )?;
+
+    let output = kiri(&config)
+        .args(["pick", "commands"])
+        .arg(root)
+        .args(["--filter", "needle", "--print0"])
+        .output()
+        .await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout.strip_suffix(b"\0"),
+        Some(path.as_os_str().as_encoded_bytes())
+    );
+    let output = kiri(&config)
+        .args(["pick", "commands", "--filter", "target.txt", "--print0"])
+        .current_dir(root)
+        .output()
+        .await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout.strip_suffix(b"\0"),
+        Some(path.as_os_str().as_encoded_bytes())
+    );
+
+    let mut worker = Worker::start(&config).await?;
+    let Reply::Hello { capabilities } = worker.read_reply().await? else {
+        bail!("worker did not answer hello");
+    };
+    assert!(
+        capabilities
+            .iter()
+            .any(|value| value == NAMED_SOURCES_CAPABILITY)
+    );
+    let hit = worker
+        .open_hit(named_source("commands", root), "needle")
+        .await?;
+    assert_eq!(hit.text, "needle label -> target.txt");
+    assert_eq!(Path::new(&hit.value), path);
+    assert_eq!(hit.path.as_deref().map(Path::new), Some(path.as_path()));
+
+    worker
+        .send(Request::Query {
+            request_id: 3,
+            session_id: 1,
+            revision: 1,
+            query: "target.txt".into(),
+        })
+        .await?;
+    let plain = worker.settled_hit(1).await?;
+    assert_eq!(plain.text, format!("plain: {}", path.display()));
+    assert_eq!(plain.value, hit.value);
+    assert_eq!(plain.path, None);
+    worker.shutdown(4).await
+}
+
+#[tokio::test]
+async fn pick_files_and_grep_match_legacy_commands() -> Result<()> {
+    let work = tempfile::tempdir()?;
+    let config = work.path().join("kiri.toml");
+    write_config(&config, &[])?;
+    let root = work.path().join("root");
+    fs::create_dir(&root)?;
+    fs::write(root.join("needle.txt"), "the needle\n")?;
+    for name in ["files", "grep"] {
+        let legacy = kiri(&config)
+            .arg(name)
+            .arg(&root)
+            .args(["--filter", "needle", "--matcher", "exact", "--print0"])
+            .output()
+            .await?;
+        let named = kiri(&config)
+            .args(["pick", name])
+            .arg(&root)
+            .args(["--filter", "needle", "--matcher", "exact", "--print0"])
+            .output()
+            .await?;
+        assert!(legacy.status.success() && named.status.success());
+        assert_eq!(named.stdout, legacy.stdout);
+    }
+    let mut worker = Worker::start(&config).await?;
+    let grep = worker
+        .open_hit(named_source("grep", &root), "needle")
+        .await?;
+    assert_eq!((grep.line, grep.column), (Some(1), Some(5)));
+    assert_eq!(Path::new(&grep.value), root.join("needle.txt"));
+    assert_eq!(grep.path, None);
+    worker.shutdown(3).await
+}
+
+#[tokio::test]
+async fn missing_names_and_builtin_collisions_report_errors() -> Result<()> {
+    let work = tempfile::tempdir()?;
+    let config = work.path().join("kiri.toml");
+    write_config(&config, &[])?;
+    let output = kiri(&config)
+        .args(["pick", "absent", "--filter", ""])
+        .output()
+        .await?;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains(r#"unknown source "absent""#));
+
+    let mut worker = Worker::start(&config).await?;
+    worker.open(named_source("absent", work.path()), "").await?;
+    let error = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Err(error) = worker.read_reply().await {
+                return error;
+            }
+        }
+    })
+    .await?;
+    assert!(error.to_string().contains(r#"unknown source "absent""#));
+    worker.shutdown(3).await?;
+
+    fs::write(
+        &config,
+        "[sources.files]\nkind = 'path_list'\nfile = 'anything'\n",
+    )?;
+    let output = kiri(&config)
+        .args(["pick", "files", "--filter", ""])
+        .output()
+        .await?;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains(r#"source name "files" is reserved"#));
+    Ok(())
+}
+
+#[tokio::test]
 async fn worker_items_match_original_text_and_return_the_opaque_action() -> Result<()> {
     let work = tempfile::tempdir()?;
     let config = work.path().join("kiri.toml");
@@ -408,20 +637,25 @@ async fn worker_git_files_use_relative_paths_by_default_and_allow_overrides() ->
         ("items", "item: {{ text }}"),
         ("git_files", "tracked: {{ path }}"),
     ];
-    for (formats, expected) in [
-        (&formats[..2], "src/report.txt"),
-        (&formats[..], "tracked: src/report.txt"),
+    let subdirectory = root.join("src");
+    for (source, formats, expected) in [
+        (
+            Source::GitFiles {
+                root: subdirectory.to_string_lossy().into_owned(),
+            },
+            &formats[..2],
+            "src/report.txt",
+        ),
+        (
+            named_source("git_files", &subdirectory),
+            &formats[..],
+            "tracked: src/report.txt",
+        ),
     ] {
         write_config(&config, formats)?;
         let mut worker = Worker::start(&config).await?;
-        let hit = worker
-            .open_hit(
-                Source::GitFiles {
-                    root: root.join("src").to_string_lossy().into_owned(),
-                },
-                "report.txt",
-            )
-            .await?;
+        let hit = worker.open_hit(source, "report.txt").await?;
+        assert_eq!(hit.path, None);
         assert_eq!(hit.text, expected);
         assert!(hit.styles.is_empty());
         assert!(Path::new(&hit.value).is_absolute());
@@ -432,6 +666,13 @@ async fn worker_git_files_use_relative_paths_by_default_and_allow_overrides() ->
         worker.shutdown(3).await?;
     }
     Ok(())
+}
+
+fn named_source(name: &str, root: &Path) -> Source {
+    Source::Named {
+        name: name.into(),
+        root: root.to_string_lossy().into_owned(),
+    }
 }
 
 fn files_source(root: &Path) -> Source {
@@ -451,6 +692,10 @@ fn grep_source(root: &Path) -> Source {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Reply {
+    Hello {
+        #[serde(default)]
+        capabilities: Vec<String>,
+    },
     Snapshot {
         revision: u64,
         snapshot: Snapshot,
@@ -480,6 +725,7 @@ struct Hit {
     id: u64,
     text: String,
     value: String,
+    path: Option<String>,
     ranges: Vec<(usize, usize)>,
     #[serde(default)]
     styles: Vec<WireStyle>,
