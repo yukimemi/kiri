@@ -1,6 +1,7 @@
+#[cfg(not(unix))]
+use std::{fs::File, io::BufRead};
 use std::{
-    fs::File,
-    io::{self, BufRead},
+    io,
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -84,24 +85,66 @@ impl SourceConfig {
                 let file = crate::config::expand_home(&file)?;
                 let file = normalize_path(&root, &file)
                     .with_context(|| format!("resolving path list {}", file.display()))?;
-                let input = input.clone();
-                // A FIFO can block even in open(). Like stdin, this reader must
-                // not hold up Tokio runtime shutdown after its session closes.
-                std::thread::Builder::new()
-                    .name("kiri-path-list".into())
-                    .spawn(move || {
-                        if let Err(error) = read_path_list(&root, &file, &input) {
-                            let _ = input.blocking_send(ProviderEvent::Error(format!("{error:#}")));
-                        }
-                    })
-                    .context("starting path list reader")?;
-                Ok(())
+                #[cfg(unix)]
+                {
+                    run_path_list(&root, file, input).await
+                }
+                #[cfg(not(unix))]
+                {
+                    spawn_path_list(root, file, input.clone())
+                }
             }
             Self::Command { argv } => run_command(&root, &argv, input).await,
         }
     }
 }
 
+#[cfg(unix)]
+async fn run_path_list(
+    root: &Path,
+    file: PathBuf,
+    input: &mpsc::Sender<ProviderEvent>,
+) -> Result<()> {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+
+    let origin = format!("path list {}", file.display());
+    // Open nonblocking before checking the descriptor's type: even if the
+    // path is replaced with a FIFO, open cannot wait for a writer.
+    let (file, is_fifo) = tokio::task::spawn_blocking(move || {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(file)?;
+        let is_fifo = file.metadata()?.file_type().is_fifo();
+        Ok::<_, io::Error>((file, is_fifo))
+    })
+    .await?
+    .with_context(|| format!("opening {origin}"))?;
+    if is_fifo {
+        let reader = tokio::net::unix::pipe::Receiver::from_file(file)
+            .with_context(|| format!("registering {origin}"))?;
+        stream(reader, &origin, input, |line| path_list_item(root, line)).await
+    } else {
+        let reader = tokio::fs::File::from_std(file);
+        stream(reader, &origin, input, |line| path_list_item(root, line)).await
+    }
+}
+
+#[cfg(not(unix))]
+fn spawn_path_list(root: PathBuf, file: PathBuf, input: mpsc::Sender<ProviderEvent>) -> Result<()> {
+    // A blocked file read must not hold up runtime shutdown.
+    std::thread::Builder::new()
+        .name("kiri-path-list".into())
+        .spawn(move || {
+            if let Err(error) = read_path_list(&root, &file, &input) {
+                let _ = input.blocking_send(ProviderEvent::Error(format!("{error:#}")));
+            }
+        })
+        .context("starting path list reader")?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
 fn read_path_list(root: &Path, file: &Path, input: &mpsc::Sender<ProviderEvent>) -> Result<()> {
     if input.is_closed() {
         return Ok(());
@@ -122,21 +165,23 @@ fn read_path_list(root: &Path, file: &Path, input: &mpsc::Sender<ProviderEvent>)
         {
             break;
         }
-        let line = record(&buffer);
-        if line.is_empty() {
-            continue;
-        }
-        let candidate = native_path(line)
-            .and_then(|path| file_candidate(root, path, None))
-            .with_context(|| format!("{origin}, line {number}"))?;
-        if input
-            .blocking_send(ProviderEvent::Candidate(candidate))
-            .is_err()
+        if let Some(candidate) = path_list_item(root, record(&buffer))
+            .with_context(|| format!("{origin}, line {number}"))?
+            && input
+                .blocking_send(ProviderEvent::Candidate(candidate))
+                .is_err()
         {
             break;
         }
     }
     Ok(())
+}
+
+fn path_list_item(root: &Path, line: &[u8]) -> Result<Option<CandidateInput>> {
+    if line.is_empty() {
+        return Ok(None);
+    }
+    file_candidate(root, native_path(line)?, None).map(Some)
 }
 
 fn record(buffer: &[u8]) -> &[u8] {
@@ -214,7 +259,7 @@ async fn stream(
     reader: impl AsyncRead + Unpin,
     origin: &str,
     input: &mpsc::Sender<ProviderEvent>,
-    mut parse: impl FnMut(&[u8]) -> Result<CandidateInput>,
+    mut parse: impl FnMut(&[u8]) -> Result<Option<CandidateInput>>,
 ) -> Result<()> {
     let mut reader = BufReader::new(reader);
     let mut buffer = Vec::new();
@@ -230,12 +275,12 @@ async fn stream(
         {
             return Ok(());
         }
-        let candidate =
-            parse(record(&buffer)).with_context(|| format!("{origin}, line {number}"))?;
-        if input
-            .send(ProviderEvent::Candidate(candidate))
-            .await
-            .is_err()
+        if let Some(candidate) =
+            parse(record(&buffer)).with_context(|| format!("{origin}, line {number}"))?
+            && input
+                .send(ProviderEvent::Candidate(candidate))
+                .await
+                .is_err()
         {
             return Ok(());
         }
@@ -274,7 +319,9 @@ async fn run_command(
         .with_context(|| format!("starting {origin}"))?;
     let stdout = child.stdout.take().expect("piped source stdout");
     let mut stderr = child.stderr.take().expect("piped source stderr");
-    let candidates = stream(stdout, &origin, input, |line| command_item(root, line));
+    let candidates = stream(stdout, &origin, input, |line| {
+        command_item(root, line).map(Some)
+    });
     let status = async {
         // Read both pipes concurrently, but bound retained diagnostics.
         let mut diagnostics = Vec::new();
@@ -359,7 +406,7 @@ mod tests {
         let records =
             b"{\"text\":\"opaque/a.txt\"}\n{\"text\":\"a label\",\"path\":\"real/a.txt\"}\n{}";
         let result = stream(records.as_slice(), "test source", &input, |line| {
-            command_item(root.path(), line)
+            command_item(root.path(), line).map(Some)
         })
         .await;
         let error = format!("{:#}", result.unwrap_err());

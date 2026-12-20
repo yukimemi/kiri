@@ -425,6 +425,58 @@ async fn path_list_worker_shutdown_does_not_wait_for_fifo_eof() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn path_list_worker_releases_writerless_fifo_on_each_close() -> Result<()> {
+    let work = tempfile::tempdir()?;
+    let root = work.path();
+    let config = root.join("kiri.toml");
+    let fifo = root.join("paths");
+    write_path_list_config(&config)?;
+    assert!(Command::new("mkfifo").arg(&fifo).status().await?.success());
+    let fifo = fifo.canonicalize()?;
+
+    let mut worker = Worker::start(&config).await?;
+    let pid = worker.child.id().context("worker process ID")?;
+    let descriptors = format!("/proc/{pid}/fd");
+    let wait_for_reader = async |expected| -> Result<()> {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let open = fs::read_dir(&descriptors)?
+                    .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+                    .any(|path| path == fifo);
+                if open == expected {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("FIFO reader should be open: {expected}"))?
+    };
+
+    for request_id in 3..6 {
+        worker.open(named_source("listed", root), "").await?;
+        wait_for_reader(true).await?;
+        worker
+            .send(Request::Close {
+                request_id,
+                session_id: 1,
+            })
+            .await?;
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(worker.read_reply().await?, Reply::Ack { request_id: id } if id == request_id) {
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+        })
+        .await??;
+        wait_for_reader(false).await?;
+    }
+    worker.shutdown(6).await
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn path_list_worker_previews_and_selects_the_original_filename_bytes() -> Result<()> {
@@ -437,7 +489,13 @@ async fn path_list_worker_previews_and_selects_the_original_filename_bytes() -> 
     write_path_list_config(&config)?;
     let filename = b"report-\xff.txt";
     let actual = root.join(std::ffi::OsStr::from_bytes(filename));
-    fs::write(&actual, "original file\n")?;
+    // APFS can reject the filename even though the path list and worker must
+    // still carry its bytes without substituting the existing lookalike.
+    let original_exists = match fs::write(&actual, "original file\n") {
+        Ok(()) => true,
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EILSEQ | libc::EINVAL)) => false,
+        Err(error) => return Err(error.into()),
+    };
     fs::write(root.join("report-\u{fffd}.txt"), "different file\n")?;
     fs::write(root.join("paths"), b"report-\xff.txt\n")?;
 
@@ -463,10 +521,12 @@ async fn path_list_worker_previews_and_selects_the_original_filename_bytes() -> 
     };
     assert_eq!(path.as_bytes(), expected);
     assert_eq!(hit.value, *path);
-    assert_eq!(
-        fs::read(std::ffi::OsStr::from_bytes(hit.value.as_bytes()))?,
-        b"original file\n"
-    );
+    if original_exists {
+        assert_eq!(
+            fs::read(std::ffi::OsStr::from_bytes(hit.value.as_bytes()))?,
+            b"original file\n"
+        );
+    }
 
     worker
         .send(Request::Preview {
@@ -485,7 +545,13 @@ async fn path_list_worker_previews_and_selects_the_original_filename_bytes() -> 
                 preview,
             } = worker.read_reply_as::<WireValue<'static>>().await?
             {
-                assert_eq!(preview.lines, ["original file"]);
+                if original_exists {
+                    assert!(preview.error.is_none(), "{:?}", preview.error);
+                    assert_eq!(preview.lines, ["original file"]);
+                } else {
+                    assert!(preview.error.is_some());
+                    assert!(preview.lines.is_empty());
+                }
                 return Ok::<_, anyhow::Error>(());
             }
         }
@@ -892,6 +958,7 @@ impl WireStyle {
 struct PreviewReply {
     path: String,
     lines: Vec<String>,
+    error: Option<String>,
 }
 
 struct Worker {
@@ -1122,6 +1189,7 @@ async fn worker_files_display_remaps_highlights_and_preserves_preview_path() -> 
             {
                 assert_eq!(Path::new(&preview.path), file.as_path());
                 assert_eq!(preview.lines, ["preview content"]);
+                assert!(preview.error.is_none(), "{:?}", preview.error);
                 return Ok::<_, anyhow::Error>(());
             }
         }

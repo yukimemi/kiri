@@ -25,5 +25,9 @@ kiri-core = { path = "../kiri-core", version = "0.12.0" }
 kiri-protocol = { path = "../kiri-protocol", version = "0.12.0" }
 kiri-tui = { path = "../kiri-tui", version = "0.12.0" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+tokio = { workspace = true, features = ["net"] }
+
 [dev-dependencies]
 tempfile = "3.27.0"

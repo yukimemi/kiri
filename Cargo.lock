@@ -1545,6 +1545,7 @@ dependencies = [
  "kiri-core",
  "kiri-protocol",
  "kiri-tui",
+ "libc",
  "rmp-serde",
  "rusqlite",
  "serde",
