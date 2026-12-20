@@ -21,9 +21,9 @@ serde.workspace = true
 serde_json.workspace = true
 teravars.workspace = true
 tokio = { workspace = true, features = ["fs", "process"] }
-kiri-core = { path = "../kiri-core", version = "0.12.0" }
-kiri-protocol = { path = "../kiri-protocol", version = "0.12.0" }
-kiri-tui = { path = "../kiri-tui", version = "0.12.0" }
+kiri-core = { path = "../kiri-core", version = "0.13.0" }
+kiri-protocol = { path = "../kiri-protocol", version = "0.13.0" }
+kiri-tui = { path = "../kiri-tui", version = "0.13.0" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
