@@ -25,6 +25,11 @@ kiri-core = { path = "../kiri-core", version = "0.13.0" }
 kiri-protocol = { path = "../kiri-protocol", version = "0.13.0" }
 kiri-tui = { path = "../kiri-tui", version = "0.13.0" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# kqueue cannot watch /dev/tty when stdin is a pipe.
+# Keep the backend change out of the embeddable kiri-tui library.
+crossterm = { workspace = true, features = ["use-dev-tty"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 tokio = { workspace = true, features = ["net"] }
