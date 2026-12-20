@@ -11,7 +11,11 @@ use std::{
 };
 use teravars::{ConfigSource, Engine, discover_config_files, load_merged_sources, system_context};
 
-use crate::display::{self, DisplayFormat, DisplayPart};
+use crate::{
+    display::{self, DisplayFormat, DisplayPart},
+    git_files,
+    source::{BuiltinSource, SourceConfig},
+};
 
 const DEFAULT_CONFIG: &str = include_str!("../defaults.toml");
 
@@ -27,6 +31,14 @@ pub struct Config {
     pub ui: UiConfig,
     #[serde(default)]
     pickers: HashMap<String, PickerOptions>,
+    #[serde(default)]
+    sources: HashMap<String, SourceConfig>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PickerSource<'a> {
+    Builtin(BuiltinSource),
+    Configured(&'a SourceConfig),
 }
 
 #[derive(Clone, Deserialize)]
@@ -126,6 +138,52 @@ struct SorterOverride {
 }
 
 impl Config {
+    pub(crate) fn source(&self, name: &str) -> Result<PickerSource<'_>> {
+        if let Some(builtin) = BuiltinSource::from_name(name) {
+            return Ok(PickerSource::Builtin(builtin));
+        }
+        self.sources
+            .get(name)
+            .map(PickerSource::Configured)
+            .with_context(|| format!("unknown source {name:?}"))
+    }
+
+    pub(crate) fn start_configured(
+        &self,
+        name: &str,
+        source: &SourceConfig,
+        root: PathBuf,
+        search: SessionOptions,
+        display: bool,
+    ) -> Session {
+        let (session, input) = if let Some(format) = display.then(|| self.display(name)).flatten() {
+            Session::start_with_candidate_display(search, move |candidate| {
+                let mut context = teravars::Context::new();
+                context.insert("text", &candidate.text);
+                if candidate.file_target {
+                    let path = kiri_tui::value_path(&candidate.value);
+                    context.insert("path", &path.to_string_lossy());
+                }
+                format(&context)
+            })
+        } else {
+            Session::start(search)
+        };
+        source.spawn(root, input);
+        session
+    }
+
+    pub(crate) fn start_git_files(
+        &self,
+        root: PathBuf,
+        search: SessionOptions,
+        display: bool,
+    ) -> Session {
+        let (session, input) = self.start_candidates(display.then_some("git_files"), search);
+        git_files::spawn(root, input);
+        session
+    }
+
     pub(crate) fn files_options(&self) -> FilesOptions {
         self.files.clone()
     }
@@ -188,26 +246,44 @@ impl Config {
         limit: Option<usize>,
     ) -> SessionOptions {
         let overrides = self.pickers.get(picker);
-        let matcher = overrides.and_then(|p| p.matcher.as_ref());
-        let sorter = overrides.and_then(|p| p.sorter.as_ref());
+        // The legacy Git files picker inherited search settings from items.
+        let fallback = if picker == "git_files" {
+            self.pickers.get("items")
+        } else {
+            None
+        };
+        let mut sorters = [overrides, fallback]
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.sorter.as_ref());
+        let mut matchers = [overrides, fallback]
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.matcher.as_ref());
         SessionOptions {
             query,
-            matcher: matcher.and_then(|m| m.mode).unwrap_or(self.matcher.mode),
-            case_sensitive: matcher
-                .and_then(|m| m.case_sensitive)
+            matcher: matchers
+                .clone()
+                .find_map(|m| m.mode)
+                .unwrap_or(self.matcher.mode),
+            case_sensitive: matchers
+                .find_map(|m| m.case_sensitive)
                 .unwrap_or(self.matcher.case_sensitive),
-            sort: sorter
-                .and_then(|s| s.order.clone())
+            sort: sorters
+                .clone()
+                .find_map(|s| s.order.clone())
                 .unwrap_or_else(|| self.sorter.order.clone()),
-            empty_query_sort: sorter
-                .and_then(|s| s.empty_query_order.clone())
+            empty_query_sort: sorters
+                .clone()
+                .find_map(|s| s.empty_query_order.clone())
                 .unwrap_or_else(|| self.sorter.empty_query_order.clone()),
-            history_weight: sorter
-                .and_then(|s| s.history_weight)
+            history_weight: sorters
+                .find_map(|s| s.history_weight)
                 .unwrap_or(self.sorter.history_weight),
             limit: Some(
                 limit
-                    .or(overrides.and_then(|p| p.max_results))
+                    .or_else(|| overrides.and_then(|p| p.max_results))
+                    .or_else(|| fallback.and_then(|p| p.max_results))
                     .unwrap_or(self.max_results),
             ),
         }
@@ -230,6 +306,16 @@ impl Config {
 
     fn prepare(&mut self) -> Result<()> {
         validate_search_options(self.max_results, self.sorter.history_weight)?;
+        for (name, source) in &self.sources {
+            ensure!(!name.is_empty(), "source name must not be empty");
+            ensure!(
+                BuiltinSource::from_name(name).is_none() && name != "items",
+                "source name {name:?} is reserved"
+            );
+            source
+                .validate()
+                .with_context(|| format!("invalid options for source {name:?}"))?;
+        }
         self.pickers.entry("files".into()).or_default();
         for (name, picker) in &mut self.pickers {
             validate_search_options(
@@ -284,7 +370,7 @@ fn validate_search_options(max_results: usize, history_weight: f64) -> Result<()
     Ok(())
 }
 
-fn expand_home(path: &Path) -> Result<PathBuf> {
+pub(crate) fn expand_home(path: &Path) -> Result<PathBuf> {
     if let Ok(rest) = path.strip_prefix("~") {
         return Ok(dirs::home_dir()
             .context("cannot expand ~: home directory is unknown")?

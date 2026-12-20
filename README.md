@@ -81,6 +81,8 @@ provider channel while running `kiri_tui::run` on a blocking thread.
 ```sh
 kiri files
 kiri files /path/to/project
+kiri pick files /path/to/project
+kiri pick git_files /path/to/repo
 kiri files --dirs --hidden
 kiri files --query main --matcher fuzzy
 kiri files --filter 'giji' --matcher migemo
@@ -88,6 +90,12 @@ kiri files --sort 'recency:desc, alphabetical:asc'
 git branch | kiri
 kiri --filter foo --matcher exact
 ```
+
+`kiri pick NAME [ROOT]` opens a built-in or configured source, using the
+current directory if no root is given. `kiri files` and `kiri grep` are aliases
+for `kiri pick files` and `kiri pick grep`. `git_files` lists tracked paths in
+the containing Git worktree and requires Git. `kiri pick stdin` explicitly reads
+piped input and does not take a root.
 
 `files --dirs` picks directories instead of files, excluding the search root.
 `--hidden` includes hidden entries without disabling ignore rules. Directory
@@ -163,6 +171,8 @@ kiri self-update --check    # only report whether a newer release exists
 The Neovim frontend lives in the separate [kiri.nvim](https://github.com/yukimemi/kiri.nvim) repository. Install the `kiri` executable on PATH and add `kiri.nvim` (not this Rust workspace) to Neovim's runtimepath.
 
 Both frontends share the same configuration, history, and search engine.
+Open a named source from Neovim with `:KiriPick NAME [root]` or
+`require('kiri').source('NAME', { cwd = '/path/to/project' })`.
 
 ## Configuration
 
@@ -216,11 +226,12 @@ display_format = '{% raw %}{{ path | path_file_name }}{% endraw %}'
 | `grep` | `path` (relative to the search root), `line`, `column` (both 1-based; column is in bytes), `text` (shown line content) | `path:line: text` |
 | `stdin` (terminal) | `text` (input record) | Input record |
 | `items` (editor) | `text` (supplied item text) | Item text |
-| `git_files` (editor) | `path` (relative to the Git worktree root) | Relative path |
+| `git_files` | `path` (relative to the Git worktree root) | Relative path |
+| Configured source | `text`; `path` (absolute, only for file rows) | Original text, or the supplied path if there is no text |
 
 To restore the original plain relative path for `files`, set `display_format = '{% raw %}{{ path }}{% endraw %}'` under `[pickers.files]`.
 
-Templates change only presentation. Matching and sorting still use the original text; you can search for a directory even if the label shows only the file name. Selection, actions, previews, and CLI output still use the original candidate data. `--filter` does not render labels. Git files still uses `pickers.items` for search and sort settings, not for labels.
+Templates change only presentation. Matching and sorting still use the original text; you can search for a directory even if the label shows only the file name. Selection, actions, previews, and CLI output still use the original candidate data. `--filter` does not render labels. `git_files` uses `pickers.git_files` settings, falling back to `pickers.items` for unspecified search and sort settings, not for labels.
 
 If a label cannot be rendered, the picker uses the original label without treating the search as failed. The editor worker also falls back to original labels when longer labels would otherwise push results out of a snapshot.
 
@@ -232,6 +243,54 @@ display_format = '{% raw %}{% if text %}› {{ text }}{% else %}(empty){% endif 
 ```
 
 Prefer TOML literal strings (single quotes) to avoid an extra layer of escaping.
+
+### Named sources
+
+Define the input under `[sources.NAME]` and put optional search, sort, and
+display settings under `[pickers.NAME]`. Built-in names (`files`, `grep`,
+`git_files`, `stdin`, and the editor's `items`) cannot be redefined.
+
+```toml
+[sources.chronicle]
+kind = "path_list"
+file = "~/.local/state/chronicle/recent.txt"
+
+[pickers.chronicle.sorter]
+empty_query_order = "index:asc"
+
+[sources.work_notes]
+kind = "command"
+argv = ["work-notes", "--format", "jsonl"]
+
+[pickers.work_notes]
+display_format = '{% raw %}{% if path is defined %}{{ text }} — {{ path | path_file_name }}{% else %}{{ text }}{% endif %}{% endraw %}'
+```
+
+Open these from the terminal with `kiri pick chronicle` or
+`kiri pick work_notes /path/to/project`. The Chronicle example keeps the file's
+input order when the query is empty. A path list contains one path per line.
+The list filename can start with `~/`; relative list filenames and relative
+entry paths resolve against the picker root.
+
+Commands run directly (no implicit shell), with the picker root as their
+working directory. Each stdout line must be a JSON object with `text`, `path`,
+or both:
+
+```jsonl
+{"path":"notes/today.md"}
+{"text":"Weekly review","path":"notes/weekly.md"}
+{"text":"No review scheduled"}
+```
+
+A row with `path` uses the absolute file path for preview and selection, and
+uses `text` for matching when supplied. A text-only row is not a file target,
+even if it looks like a path; the CLI prints its original text. Custom pickers
+do not replace the saved files or grep session.
+
+On Unix, path lists preserve filename bytes even when they are not UTF-8.
+In worker snapshots, `path` and `value` for such a row are MessagePack
+binary values; pass those same bytes back for preview or acceptance.
+UTF-8 paths and display text remain MessagePack strings.
 
 ### Styled label parts
 

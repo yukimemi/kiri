@@ -44,6 +44,7 @@ impl Target {
 
 pub(super) struct Pane {
     pub(super) provider: Option<super::PreviewProvider>,
+    pub(super) file_targets_only: bool,
     pub(super) theme: Theme,
     handle: Handle,
     sender: mpsc::UnboundedSender<(Key, Preview)>,
@@ -63,6 +64,7 @@ impl Pane {
         let (sender, receiver) = mpsc::unbounded_channel();
         Self {
             provider: None,
+            file_targets_only: false,
             theme: Theme::default(),
             handle,
             sender,
@@ -101,6 +103,7 @@ impl Pane {
     /// file and line stays (typing in the files picker, a pending grep query), but is
     /// only shown while that candidate is selected again.
     pub(super) fn want(&mut self, next: Option<(Key, &Candidate)>, now: Instant) {
+        let next = next.filter(|(_, candidate)| !self.file_targets_only || candidate.file_target);
         if self.wanted.as_ref().map(|(key, _)| *key) == next.map(|(key, _)| key) {
             return;
         }
@@ -292,6 +295,7 @@ mod tests {
             id,
             text: path.to_owned(),
             value: path.as_bytes().to_vec(),
+            file_target: false,
             size: None,
             modified: None,
             location: line.map(|line| Location { line, column: 1 }),
@@ -516,6 +520,37 @@ mod tests {
         drop(release);
         worker.join().unwrap();
         result.expect("runtime must shut down before the preview provider returns");
+    }
+
+    #[tokio::test]
+    async fn typed_source_hides_preview_for_plain_text_with_the_same_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "file contents\n").unwrap();
+        let mut pane = Pane::new(Handle::current(), Some(true));
+        pane.file_targets_only = true;
+        let file_item = Candidate {
+            value: file.into_os_string().into_encoded_bytes(),
+            file_target: true,
+            ..candidate(1, "note.txt", None)
+        };
+        let now = Instant::now();
+        pane.want(Some(((1, 1), &file_item)), now);
+        pane.poll(now + DEBOUNCE);
+        let (key, preview) = tokio::time::timeout(Duration::from_secs(2), pane.receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pane.deliver(key, preview));
+        assert!(text(&pane.rows(80, 10)[0]).contains("file contents"));
+
+        let plain_item = Candidate {
+            id: 2,
+            file_target: false,
+            ..file_item
+        };
+        pane.want(Some(((1, 2), &plain_item)), now);
+        assert!(pane.rows(80, 10).is_empty());
     }
 
     #[tokio::test]

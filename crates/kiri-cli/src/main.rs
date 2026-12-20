@@ -2,6 +2,7 @@ mod config;
 mod display;
 mod git_files;
 mod history;
+mod source;
 mod update;
 mod worker;
 
@@ -13,13 +14,15 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use clap::{Parser, Subcommand};
+use clap::{Args as ClapArgs, Parser, Subcommand};
+use config::PickerSource;
 use kiri_core::{
     Candidate, CandidateInput, FilesOptions, GrepOptions, MatcherMode, ProviderEvent,
     SessionOptions, Snapshot, SortOrder,
 };
 use kiri_protocol::{FileOptions, ResumeState, SearchOptions, Source};
 use kiri_tui::{self as tui, HistoryReceiver, InputMode, Search, value_path};
+use source::BuiltinSource;
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Parser)]
@@ -65,15 +68,18 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Open a built-in or configured source (default root: current directory).
+    Pick {
+        name: String,
+        root: Option<PathBuf>,
+        #[command(flatten)]
+        files: FileArgs,
+    },
     /// Find files under a directory (default: current directory).
     Files {
         root: Option<PathBuf>,
-        /// Find directories instead of files.
-        #[arg(long)]
-        dirs: bool,
-        /// Include hidden entries.
-        #[arg(long)]
-        hidden: bool,
+        #[command(flatten)]
+        files: FileArgs,
     },
     /// Search file contents live under a directory (default: current directory).
     ///
@@ -99,6 +105,26 @@ enum Command {
         #[arg(long)]
         stdio: bool,
     },
+}
+
+#[derive(ClapArgs)]
+struct FileArgs {
+    /// Find directories instead of files (files picker only).
+    #[arg(long)]
+    dirs: bool,
+    /// Include hidden entries (files picker only).
+    #[arg(long)]
+    hidden: bool,
+}
+
+impl From<FileArgs> for FileOptions {
+    fn from(args: FileArgs) -> Self {
+        Self {
+            hidden: args.hidden.then_some(true),
+            directories: args.dirs,
+            ..Default::default()
+        }
+    }
 }
 
 #[tokio::main]
@@ -144,20 +170,9 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
             worker::run(config).await?;
             return Ok(0);
         }
-        Some(Command::Grep { root }) => (
-            "grep",
-            Some(root.map_or_else(std::env::current_dir, Ok)?),
-            FileOptions::default(),
-        ),
-        Some(Command::Files { root, dirs, hidden }) => (
-            "files",
-            Some(root.map_or_else(std::env::current_dir, Ok)?),
-            FileOptions {
-                hidden: hidden.then_some(true),
-                directories: dirs,
-                ..Default::default()
-            },
-        ),
+        Some(Command::Pick { name, root, files }) => (name, root, files.into()),
+        Some(Command::Grep { root }) => ("grep".into(), root, FileOptions::default()),
+        Some(Command::Files { root, files }) => ("files".into(), root, files.into()),
         Some(Command::Resume) => {
             let state = history::load_resume(&config.history)
                 .await?
@@ -167,23 +182,35 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
                 Source::Grep { root, options } => ("grep", root, options),
                 Source::Items { .. } => anyhow::bail!("cannot resume an items picker"),
                 Source::GitFiles { .. } => anyhow::bail!("cannot resume a Git files picker"),
+                Source::Named { .. } => anyhow::bail!("cannot resume a named source"),
             };
-            let input = (picker, Some(PathBuf::from(root)), options.clone());
+            let input = (picker.into(), Some(PathBuf::from(root)), options.clone());
             resume = Some(state);
             input
         }
-        None if io::stdin().is_terminal() => (
-            "files",
-            Some(std::env::current_dir()?),
-            FileOptions::default(),
-        ),
-        None => ("stdin", None, FileOptions::default()),
+        None if io::stdin().is_terminal() => ("files".into(), None, FileOptions::default()),
+        None => ("stdin".into(), None, FileOptions::default()),
     };
-    // Both providers produce root-joined absolute candidate values.
-    let root = root
-        .map(std::path::absolute)
-        .transpose()
-        .context("resolving the search root")?;
+    let source = config.source(&picker)?;
+    let files = matches!(source, PickerSource::Builtin(BuiltinSource::Files));
+    let grep = matches!(source, PickerSource::Builtin(BuiltinSource::Grep));
+    let stdin = matches!(source, PickerSource::Builtin(BuiltinSource::Stdin));
+    let custom = matches!(source, PickerSource::Configured(_));
+    anyhow::ensure!(
+        resume.is_some()
+            || files
+            || (!file_overrides.directories && file_overrides.hidden.is_none()),
+        "--dirs and --hidden are only supported by the files picker"
+    );
+    let root = if stdin {
+        anyhow::ensure!(root.is_none(), "the stdin picker does not take a root");
+        None
+    } else {
+        Some(
+            root.map_or_else(std::env::current_dir, std::path::absolute)
+                .context("resolving the search root")?,
+        )
+    };
     let filtering = args.filter.is_some();
     let query_override = args.filter.take().or(args.query.take());
     let (query, saved_options, selected, preview) = match resume {
@@ -207,7 +234,7 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
             None,
         ),
     };
-    let options = resolve_options(&config, picker, query, &args, saved_options, filtering);
+    let options = resolve_options(&config, &picker, query, &args, saved_options, filtering);
     let mut files_options = config.files_options();
     if let Some(hidden) = file_overrides.hidden {
         files_options.hidden = hidden;
@@ -215,18 +242,18 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
     if let Some(respect_ignore) = file_overrides.respect_ignore {
         files_options.respect_ignore = respect_ignore;
     }
-    if picker == "files" {
+    if files {
         files_options.directories = file_overrides.directories;
         files_options.metadata |=
             options.sort.needs_metadata() || options.empty_query_sort.needs_metadata();
     }
-    let save = if !filtering && config.history.resume_enabled() {
+    let save = if !filtering && (files || grep) && config.history.resume_enabled() {
         root.as_ref()
-            .and_then(|root| new_resume(picker, root, &options, &files_options))
+            .and_then(|root| new_resume(&picker, root, &options, &files_options))
     } else {
         None
     };
-    let history = if picker == "files" && config.history.enabled {
+    let history = if files && config.history.enabled {
         let (tx, rx) = oneshot::channel();
         let history_config = config.history.clone();
         tokio::spawn(async move {
@@ -238,7 +265,8 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
     };
     let ui = tui::Options {
         multi: args.multi,
-        previewable: root.is_some() && !files_options.directories && !args.no_preview,
+        previewable: !stdin && !files_options.directories && !args.no_preview,
+        preview_file_targets_only: custom,
         preview,
         selected,
         initial_mode: args.initial_mode.unwrap_or(config.ui.initial_mode),
@@ -254,7 +282,7 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
         },
         ..Default::default()
     };
-    let result = if picker == "grep" {
+    let (result, grep_root) = if grep {
         let session = config.start_grep(
             GrepOptions {
                 root: root.as_ref().expect("grep root").clone(),
@@ -267,29 +295,42 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
             },
             !filtering,
         );
-        search_outcome(session, history, filtering, ui).await?
+        (search_outcome(session, history, filtering, ui).await?, root)
     } else {
-        let session = if let Some(root) = &root {
-            config.start_files(root.clone(), files_options, options, !filtering)
-        } else {
-            let (session, input) =
-                config.start_candidates((!filtering).then_some("stdin"), options);
-            // A blocking read can outlive the session, especially with a named pipe.
-            // A dedicated thread must not keep Tokio runtime shutdown waiting.
-            let read0 = args.read0;
-            std::thread::Builder::new()
-                .name("kiri-stdin".into())
-                .spawn(move || read_stdin(io::stdin().lock(), read0, input))
-                .context("starting stdin reader")?;
-            session
+        let session = match source {
+            PickerSource::Builtin(BuiltinSource::Files) => config.start_files(
+                root.expect("files root"),
+                files_options,
+                options,
+                !filtering,
+            ),
+            PickerSource::Builtin(BuiltinSource::GitFiles) => {
+                config.start_git_files(root.expect("Git files root"), options, !filtering)
+            }
+            PickerSource::Configured(source) => config.start_configured(
+                &picker,
+                source,
+                root.expect("configured source root"),
+                options,
+                !filtering,
+            ),
+            PickerSource::Builtin(BuiltinSource::Stdin) => {
+                let (session, input) =
+                    config.start_candidates((!filtering).then_some("stdin"), options);
+                // A blocking read can outlive the session, especially with a named pipe.
+                // A dedicated thread must not keep Tokio runtime shutdown waiting.
+                let read0 = args.read0;
+                std::thread::Builder::new()
+                    .name("kiri-stdin".into())
+                    .spawn(move || read_stdin(io::stdin().lock(), read0, input))
+                    .context("starting stdin reader")?;
+                session
+            }
+            PickerSource::Builtin(BuiltinSource::Grep) => unreachable!("grep handled above"),
         };
-        search_outcome(session, history, filtering, ui).await?
+        (search_outcome(session, history, filtering, ui).await?, None)
     };
-    let grep_root = if picker == "grep" {
-        root.as_deref()
-    } else {
-        None
-    };
+    let grep_root = grep_root.as_deref();
     match result {
         SearchOutcome::Filtered(snapshot) => {
             if snapshot.results.is_empty() {
@@ -317,7 +358,7 @@ async fn run_command(mut args: Args, config: config::Config) -> Result<u8> {
                 }
             }
             if let Some(values) = outcome.accepted {
-                if picker == "files" && config.history.enabled {
+                if files && config.history.enabled {
                     history::record(
                         &config.history,
                         values.into_iter().map(|item| item.value.clone()).collect(),
@@ -649,6 +690,7 @@ mod tests {
             id: 0,
             text: format!("{}:{}: {content}", relative.to_string_lossy(), 42),
             value: path.as_os_str().as_encoded_bytes().to_vec(),
+            file_target: false,
             size: None,
             modified: None,
             location: Some(kiri_core::Location {

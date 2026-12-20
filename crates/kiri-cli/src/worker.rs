@@ -6,8 +6,8 @@ use kiri_core::{
     SessionOptions, Snapshot, preview,
 };
 use kiri_protocol::{
-    Event, Request, ResumeState, SearchOptions, Source, VERSION, read_frame, write_frame,
-    write_snapshot,
+    Event, NAMED_SOURCES_CAPABILITY, Request, ResumeState, SearchOptions, Source, VERSION,
+    WireValue, read_frame, write_frame, write_snapshot,
 };
 use tokio::{
     io::{self, AsyncWrite, AsyncWriteExt},
@@ -16,8 +16,9 @@ use tokio::{
 };
 
 use crate::{
-    config::{Config, HistoryConfig},
-    git_files, history,
+    config::{Config, HistoryConfig, PickerSource},
+    history,
+    source::BuiltinSource,
 };
 
 /// Largest window a client may request on either side of the focused line.
@@ -218,25 +219,15 @@ impl Worker {
         Ok(options)
     }
 
-    fn open(
-        &mut self,
-        id: u64,
-        revision: u64,
+    fn start_engine(
+        &self,
         query: String,
         source: Source,
-        overrides: SearchOptions,
-    ) -> Result<()> {
-        ensure!(
-            overrides.limit.is_none_or(|limit| limit > 0),
-            "limit must be positive"
-        );
-        ensure!(
-            !self.sessions.contains_key(&id),
-            "session {id} already exists"
-        );
-        let engine = match source {
+        overrides: &SearchOptions,
+    ) -> Result<Engine> {
+        Ok(match source {
             Source::Files { root, options } => {
-                let search = self.search_options("files", query, &overrides)?;
+                let search = self.search_options("files", query, overrides)?;
                 let metadata =
                     search.sort.needs_metadata() || search.empty_query_sort.needs_metadata();
                 let mut file_options = self.config.files_options();
@@ -257,7 +248,7 @@ impl Worker {
                 Engine::Files(session)
             }
             Source::Items { items } => {
-                let search = self.search_options("items", query, &overrides)?;
+                let search = self.search_options("items", query, overrides)?;
                 let (session, input) = self.config.start_candidates(Some("items"), search);
                 tokio::spawn(async move {
                     for item in items {
@@ -278,10 +269,8 @@ impl Worker {
             Source::GitFiles { root } => {
                 let cwd = PathBuf::from(root);
                 ensure!(cwd.is_absolute(), "Git files root must be absolute");
-                let search = self.search_options("items", query, &overrides)?;
-                let (session, input) = self.config.start_candidates(Some("git_files"), search);
-                git_files::spawn(cwd, input);
-                Engine::Items(session)
+                let search = self.search_options("git_files", query, overrides)?;
+                Engine::Items(self.config.start_git_files(cwd, search, true))
             }
             Source::Grep { root, options } => {
                 let mut grep =
@@ -301,7 +290,52 @@ impl Worker {
                 }
                 Engine::Grep(self.config.start_grep(grep, true))
             }
-        };
+            Source::Named { name, root } => {
+                let builtin = match self.config.source(&name)? {
+                    PickerSource::Builtin(builtin) => builtin,
+                    PickerSource::Configured(source) => {
+                        let search = self.search_options(&name, query, overrides)?;
+                        let root = std::path::absolute(root)?;
+                        return Ok(Engine::Items(
+                            self.config
+                                .start_configured(&name, source, root, search, true),
+                        ));
+                    }
+                };
+                let legacy = match builtin {
+                    BuiltinSource::Files => Source::Files {
+                        root,
+                        options: Default::default(),
+                    },
+                    BuiltinSource::Grep => Source::Grep {
+                        root,
+                        options: Default::default(),
+                    },
+                    BuiltinSource::GitFiles => Source::GitFiles { root },
+                    BuiltinSource::Stdin => anyhow::bail!("the stdin source is CLI-only"),
+                };
+                return self.start_engine(query, legacy, overrides);
+            }
+        })
+    }
+
+    fn open(
+        &mut self,
+        id: u64,
+        revision: u64,
+        query: String,
+        source: Source,
+        overrides: SearchOptions,
+    ) -> Result<()> {
+        ensure!(
+            overrides.limit.is_none_or(|limit| limit > 0),
+            "limit must be positive"
+        );
+        ensure!(
+            !self.sessions.contains_key(&id),
+            "session {id} already exists"
+        );
+        let engine = self.start_engine(query, source, &overrides)?;
         let snapshots = engine.subscribe();
         let core_revision = snapshots.borrow().revision;
         let mut monitor_rx = snapshots.clone();
@@ -335,7 +369,7 @@ impl Worker {
         &mut self,
         request_id: u64,
         session_id: u64,
-        path: String,
+        path: WireValue<'static>,
         line: Option<u32>,
         before: Option<usize>,
         after: Option<usize>,
@@ -344,7 +378,20 @@ impl Worker {
             .sessions
             .get_mut(&session_id)
             .ok_or_else(|| anyhow::anyhow!("unknown session {session_id}"))?;
-        ensure!(!path.is_empty(), "preview path must not be empty");
+        ensure!(
+            !path.as_bytes().is_empty(),
+            "preview path must not be empty"
+        );
+        let path = match path {
+            WireValue::Text(text) => PathBuf::from(text.into_owned()),
+            #[cfg(unix)]
+            WireValue::Bytes(bytes) => {
+                use std::os::unix::ffi::OsStringExt;
+                PathBuf::from(std::ffi::OsString::from_vec(bytes.into_owned()))
+            }
+            #[cfg(not(unix))]
+            WireValue::Bytes(bytes) => PathBuf::from(String::from_utf8(bytes.into_owned())?),
+        };
         if let Some(job) = session.preview.take() {
             job.task.abort();
         }
@@ -357,7 +404,7 @@ impl Worker {
         };
         let replies = self.previews.clone();
         let task = tokio::spawn(async move {
-            let preview = preview(PathBuf::from(path), options).await;
+            let preview = preview(path, options).await;
             let _ = replies
                 .send(PreviewReply {
                     request_id,
@@ -450,7 +497,7 @@ impl Worker {
                             self.enqueue_history(HistoryRequest::Record {
                                 request_id,
                                 session_id,
-                                values: values.into_iter().map(String::into_bytes).collect(),
+                                values: values.into_iter().map(WireValue::into_bytes).collect(),
                             })
                         } else {
                             Ok(())
@@ -597,6 +644,7 @@ pub async fn run(config: Config) -> Result<()> {
                     version: VERSION,
                     resume: config.history.resume_enabled(),
                     git_files: true,
+                    capabilities: &[NAMED_SOURCES_CAPABILITY],
                 },
             )
             .await?;
@@ -715,7 +763,7 @@ mod tests {
             SearchOptions::default(),
         )?;
 
-        worker.preview(2, 1, path.clone(), Some(2), Some(0), Some(0))?;
+        worker.preview(2, 1, path.clone().into(), Some(2), Some(0), Some(0))?;
         let reply = tokio::time::timeout(std::time::Duration::from_secs(5), preview_rx.recv())
             .await?
             .expect("expected preview reply");

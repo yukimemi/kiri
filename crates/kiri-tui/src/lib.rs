@@ -246,6 +246,8 @@ pub struct Options {
     /// Custom preview provider, executed off the UI thread.
     pub preview_provider: Option<PreviewProvider>,
     pub previewable: bool,
+    /// Only preview candidates whose original value is an explicit file target.
+    pub preview_file_targets_only: bool,
     pub preview: Option<bool>,
     pub selected: Option<ResumeSelection>,
     pub initial_mode: InputMode,
@@ -870,6 +872,7 @@ pub fn run(
     let pane = (options.previewable || options.preview_provider.is_some()).then(|| {
         let mut pane = Pane::new(Handle::current(), options.preview);
         pane.provider = options.preview_provider;
+        pane.file_targets_only = options.preview_file_targets_only;
         pane.theme = options.theme.clone();
         pane
     });
@@ -973,6 +976,7 @@ mod tests {
                 id,
                 text: id.to_string(),
                 value: id.to_string().into_bytes(),
+                file_target: false,
                 size: None,
                 modified: None,
                 location: None,

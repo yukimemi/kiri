@@ -3,12 +3,105 @@
 
 use anyhow::{Context, Result, ensure};
 use kiri_core::{CaseSensitivity, LabelSpan, MatchKind, MatcherMode, Preview, Snapshot, SortOrder};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{borrow::Cow, io::Write};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{DeserializeOwned, Visitor},
+};
+use std::{borrow::Cow, fmt, io::Write};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const VERSION: u32 = 2;
 pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+pub const NAMED_SOURCES_CAPABILITY: &str = "named_sources";
+
+/// Action data is a MessagePack string for UTF-8 and binary for native paths
+/// that cannot be expressed as UTF-8. Display text is always a string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WireValue<'a> {
+    Text(Cow<'a, str>),
+    Bytes(Cow<'a, [u8]>),
+}
+
+impl WireValue<'_> {
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Text(text) => text.as_bytes(),
+            Self::Bytes(bytes) => bytes,
+        }
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Text(text) => text.into_owned().into_bytes(),
+            Self::Bytes(bytes) => bytes.into_owned(),
+        }
+    }
+}
+
+impl From<String> for WireValue<'static> {
+    fn from(text: String) -> Self {
+        Self::Text(Cow::Owned(text))
+    }
+}
+
+impl From<&str> for WireValue<'static> {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+impl Serialize for WireValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Text(text) => serializer.serialize_str(text),
+            Self::Bytes(bytes) => serializer.serialize_bytes(bytes),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WireValue<'static> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Action;
+
+        impl Visitor<'_> for Action {
+            type Value = WireValue<'static>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a string or binary action value")
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                text: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(text.into())
+            }
+
+            fn visit_string<E: serde::de::Error>(
+                self,
+                text: String,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(text.into())
+            }
+
+            fn visit_bytes<E: serde::de::Error>(
+                self,
+                bytes: &[u8],
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(WireValue::Bytes(Cow::Owned(bytes.to_vec())))
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(
+                self,
+                bytes: Vec<u8>,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(WireValue::Bytes(Cow::Owned(bytes)))
+            }
+        }
+
+        deserializer.deserialize_any(Action)
+    }
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct SearchOptions {
@@ -56,6 +149,11 @@ pub enum Source {
     GitFiles {
         root: String,
     },
+    /// Resolve a builtin or configured source by name at the client's root.
+    Named {
+        name: String,
+        root: String,
+    },
 }
 
 /// Stable selection identity across searches; candidate IDs are session-local.
@@ -66,8 +164,7 @@ pub struct ResumeSelection {
     pub column: Option<u32>,
 }
 
-/// A completed interactive files or grep picker's search state. Git files
-/// and custom items are deliberately not persisted in the shared store.
+/// A completed interactive files or grep picker's search state.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ResumeState {
     pub source: Source,
@@ -105,7 +202,7 @@ pub enum Request {
     Preview {
         request_id: u64,
         session_id: u64,
-        path: String,
+        path: WireValue<'static>,
         line: Option<u32>,
         before: Option<usize>,
         after: Option<usize>,
@@ -113,7 +210,7 @@ pub enum Request {
     Accept {
         request_id: u64,
         session_id: u64,
-        values: Vec<String>,
+        values: Vec<WireValue<'static>>,
     },
     Close {
         request_id: u64,
@@ -136,7 +233,10 @@ pub struct Match<'a> {
     pub id: u64,
     /// Presentation text; unchanged from the candidate text unless formatted.
     pub text: &'a str,
-    pub value: Cow<'a, str>,
+    pub value: WireValue<'a>,
+    /// Explicit absolute file action for a configured source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<WireValue<'a>>,
     pub score: u32,
     pub kind: &'a MatchKind,
     /// Half-open UTF-8 byte ranges in `text`.
@@ -239,13 +339,29 @@ impl<'a> SnapshotData<'a> {
             let remaining = limit.saturating_sub(size + header_growth);
             let text = result.display_text();
             let original = result.candidate.text.as_str();
-            if text.len().min(original.len()) + result.candidate.value.len() > remaining {
+            let value_len = result.candidate.value.len();
+            let action_len = if result.candidate.file_target {
+                value_len
+            } else {
+                0
+            };
+            if text.len().min(original.len()) + value_len + action_len > remaining {
                 break;
             }
+            let bytes = result.candidate.value.as_slice();
+            let value = if result.candidate.file_target {
+                match std::str::from_utf8(bytes) {
+                    Ok(text) => WireValue::Text(Cow::Borrowed(text)),
+                    Err(_) => WireValue::Bytes(Cow::Borrowed(bytes)),
+                }
+            } else {
+                WireValue::Text(String::from_utf8_lossy(bytes))
+            };
             let mut entry = Match {
                 id: result.candidate.id,
                 text,
-                value: String::from_utf8_lossy(&result.candidate.value),
+                path: result.candidate.file_target.then(|| value.clone()),
+                value,
                 score: result.score,
                 kind: &result.kind,
                 ranges: &result.ranges,
@@ -254,7 +370,8 @@ impl<'a> SnapshotData<'a> {
                 column: result.candidate.location.map(|location| location.column),
             };
             let fitting_size = |entry: &Match<'_>| -> Result<Option<usize>> {
-                if entry.text.len() + entry.value.len() > remaining {
+                let action_len = entry.path.as_ref().map_or(0, |path| path.as_bytes().len());
+                if entry.text.len() + entry.value.as_bytes().len() + action_len > remaining {
                     return Ok(None);
                 }
                 let len = encoded_len(entry)?;
@@ -339,6 +456,9 @@ pub enum Event<'a> {
         resume: bool,
         /// Whether the `git_files` source is supported (optional v2 extension).
         git_files: bool,
+        /// Capability names for other optional v2 extensions.
+        #[serde(skip_serializing_if = "<[&str]>::is_empty")]
+        capabilities: &'a [&'a str],
     },
     Ack {
         request_id: u64,
@@ -615,21 +735,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn git_files_capability_and_source_round_trip_in_v2() {
+    async fn optional_sources_round_trip_in_v2() {
         #[derive(Deserialize)]
         struct Hello {
             version: u32,
             git_files: bool,
+            capabilities: Vec<String>,
         }
         let hello: Hello = round_trip(&Event::Hello {
             request_id: 1,
             version: VERSION,
             resume: false,
             git_files: true,
+            capabilities: &[NAMED_SOURCES_CAPABILITY],
         })
         .await;
         assert_eq!(hello.version, 2);
         assert!(hello.git_files);
+        assert_eq!(hello.capabilities, ["named_sources"]);
 
         let cwd = "C:\\src\\repo\\nested";
         let wire: HashMap<String, String> =
@@ -637,6 +760,15 @@ mod tests {
         assert_eq!(wire["type"], "git_files");
         let source = round_trip(&wire).await;
         assert!(matches!(source, Source::GitFiles { root } if root == cwd));
+
+        let wire: HashMap<String, String> = round_trip(&Source::Named {
+            name: "recent".into(),
+            root: cwd.into(),
+        })
+        .await;
+        assert_eq!(wire["type"], "named");
+        let source = round_trip(&wire).await;
+        assert!(matches!(source, Source::Named { name, root } if name == "recent" && root == cwd));
     }
 
     #[tokio::test]
@@ -661,7 +793,7 @@ mod tests {
             panic!("expected preview");
         };
         assert_eq!((request_id, session_id, line), (7, 3, Some(42)));
-        assert_eq!(path, "C:\\repo\\src\\main.rs");
+        assert_eq!(path, "C:\\repo\\src\\main.rs".into());
         assert_eq!((before, after), (None, Some(5)));
 
         // Optional keys may be omitted entirely by the client.
@@ -722,6 +854,7 @@ mod tests {
                 id,
                 text: "a.rs:3: hit".into(),
                 value: b"/r/a.rs".to_vec(),
+                file_target: false,
                 size: None,
                 modified: None,
                 location,
@@ -735,7 +868,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_matches_carry_display_text_and_a_location_only_for_grep() {
+    async fn snapshot_matches_carry_explicit_location_and_file_actions() {
         let mut grep = candidate(1, Some(Location { line: 3, column: 5 }));
         grep.label = Some(Arc::new("→ hit".into()));
         grep.label_styles = Some(Arc::new(vec![
@@ -751,15 +884,18 @@ mod tests {
             },
         ]));
         grep.ranges = vec![(4, 7)];
+        let mut file = candidate(3, None);
+        Arc::get_mut(&mut file.candidate).unwrap().file_target = true;
+        file.label = Some(Arc::new("named label".into()));
         let snapshot = Snapshot {
             revision: 1,
             history_revision: 0,
             query: "hit".into(),
             discovering: false,
             matching: false,
-            candidates: 2,
-            matched: 2,
-            results: vec![grep, candidate(2, None)],
+            candidates: 3,
+            matched: 3,
+            results: vec![grep, candidate(2, None), file],
             error: None,
             warning: None,
         };
@@ -776,6 +912,7 @@ mod tests {
         #[derive(Deserialize)]
         struct WireMatch {
             text: String,
+            path: Option<String>,
             ranges: Vec<(usize, usize)>,
             styles: Option<Vec<WireStyle>>,
             #[serde(flatten)]
@@ -809,11 +946,17 @@ mod tests {
         assert!(grep.fields.contains_key("line"));
         assert!(grep.fields.contains_key("column"));
         assert!(!grep.fields.contains_key("label"));
+        assert!(grep.path.is_none());
         let item = &wire.snapshot.results[1];
         assert_eq!(item.text, "a.rs:3: hit");
         assert!(item.styles.is_none());
         assert!(!item.fields.contains_key("line"));
         assert!(!item.fields.contains_key("column"));
+        assert!(item.path.is_none());
+        let file = &wire.snapshot.results[2];
+        assert_eq!(file.text, "named label");
+        assert_eq!(file.path.as_deref(), Some("/r/a.rs"));
+        assert!(!file.fields.contains_key("line"));
     }
 
     #[test]
@@ -942,6 +1085,7 @@ mod tests {
                             id: id as u64,
                             value: text.as_bytes().to_vec(),
                             text,
+                            file_target: false,
                             size: None,
                             modified: None,
                             location: None,
