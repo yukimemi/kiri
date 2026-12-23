@@ -31,7 +31,7 @@ kiri-tui = { path = "../kiri-tui", version = "0.13.1" }
 crossterm = { workspace = true, features = ["use-dev-tty"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
+libc = "0.2.192"
 tokio = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
